@@ -409,3 +409,75 @@ class FindingOut(ORM):
     last_seen: datetime
     retest_result: str
     history: list[Any]
+
+
+class FindingUpdateIn(BaseModel):
+    status: Literal["open", "in_remediation", "accepted_risk", "false_positive"]
+    comment: str = Field(default="", max_length=2000)
+
+
+class EvidenceOut(ORM):
+    id: uuid.UUID
+    finding_id: uuid.UUID | None
+    assessment_id: uuid.UUID
+    kind: str
+    sha256: str
+    size_bytes: int
+    content_type: str
+    redacted: bool
+    preview: dict[str, Any]
+    tool_name: str
+    tool_version: str
+    created_at: datetime
+
+
+class RemediationOut(ORM):
+    id: uuid.UUID
+    finding_id: uuid.UUID
+    title: str
+    description: str
+    root_cause: str
+    status: str
+    assignee_id: uuid.UUID | None
+    due_date: datetime | None
+    created_at: datetime
+
+
+class RemediationUpdateIn(BaseModel):
+    status: Literal["open", "in_progress", "ready_for_retest", "wont_fix"] | None = None
+    assignee_id: uuid.UUID | None = None
+    due_date: datetime | None = None
+
+
+class ReportIn(BaseModel):
+    format: Literal["pdf", "html", "json"]
+
+
+class ReportOut(ORM):
+    id: uuid.UUID
+    assessment_id: uuid.UUID
+    format: str
+    status: str
+    sha256: str
+    size_bytes: int
+    created_at: datetime
+
+
+class MonitoringIn(BaseModel):
+    authorization_id: uuid.UUID
+    name: str = Field(min_length=1, max_length=200)
+    categories: list[str] = Field(min_length=1)
+    identity_ids: list[uuid.UUID] = Field(default_factory=list)
+    interval_hours: int = Field(default=24, ge=1, le=24 * 30)
+
+
+class MonitoringOut(ORM):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    authorization_id: uuid.UUID
+    name: str
+    categories: list[Any]
+    interval_hours: int
+    next_run_at: datetime
+    last_assessment_id: uuid.UUID | None
+    enabled: bool
