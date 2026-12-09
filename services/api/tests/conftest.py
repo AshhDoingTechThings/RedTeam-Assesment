@@ -99,3 +99,106 @@ def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+class LabServer:
+    def __init__(self) -> None:
+        import uvicorn
+
+        from redteam.lab.vulnerable_app import LabState, build_app
+
+        self.state = LabState()
+        self.requests: list[str] = []
+        app = build_app(self.state)
+        requests = self.requests
+
+        async def recorder(scope, receive, send):
+            if scope["type"] == "http":
+                requests.append(f"{scope['method']} {scope['path']}")
+            await app(scope, receive, send)
+
+        self.port = _free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.server = uvicorn.Server(uvicorn.Config(recorder, host="127.0.0.1", port=self.port, log_level="error", server_header=False,
+                                                    lifespan="off"))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def start(self) -> LabServer:
+        self.thread.start()
+        for _ in range(100):
+            if self.server.started:
+                return self
+            time.sleep(0.05)
+        raise RuntimeError("lab server failed to start")
+
+    def stop(self) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=5)
+
+
+@pytest.fixture
+def lab() -> Iterator[LabServer]:
+    server = LabServer().start()
+    yield server
+    server.stop()
+
+
+@pytest.fixture
+def app():
+    from redteam.api.main import create_app
+
+    return create_app()
+
+
+class Api:
+    """Thin client that keeps cookies and sends the CSRF header like the web portal does."""
+
+    def __init__(self, app) -> None:
+        from fastapi.testclient import TestClient
+
+        self.c = TestClient(app)
+        self.c.__enter__()
+        self.org_id: str = ""
+
+    def _h(self) -> dict[str, str]:
+        tok = self.c.cookies.get("rt_csrf")
+        return {"X-CSRF-Token": tok} if tok else {}
+
+    def get(self, path: str, **kw: Any):
+        return self.c.get(path.replace("{org}", self.org_id), **kw)
+
+    def post(self, path: str, json: Any = None, headers: dict[str, str] | None = None, **kw: Any):
+        return self.c.post(path.replace("{org}", self.org_id), json=json, headers={**self._h(), **(headers or {})},
+                           **kw)
+
+    def patch(self, path: str, json: Any = None):
+        return self.c.patch(path.replace("{org}", self.org_id), json=json, headers=self._h())
+
+    def delete(self, path: str):
+        return self.c.delete(path.replace("{org}", self.org_id), headers=self._h())
+
+    def register(self, email: str, org: str = "Acme Security", password: str = "Sup3r-Secret-Pass!") -> dict:
+        r = self.post("/api/v1/auth/register", {"email": email, "password": password, "full_name": "Test User",
+                                                 "organization_name": org})
+        assert r.status_code == 201, r.text
+        self.org_id = r.json()["memberships"][0]["org_id"]
+        return r.json()
+
+
+@pytest.fixture
+def api(app) -> Api:
+    return Api(app)
+
+
+@pytest.fixture
+def make_api(app):
+    return lambda: Api(app)
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiters() -> Iterator[None]:
+    """The auth limiter is process-wide; tests register many users from the same client address."""
+    from redteam.api.deps import limiter
+
+    limiter._hits.clear()
+    yield
