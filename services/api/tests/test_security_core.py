@@ -188,3 +188,60 @@ def test_vault_release_rules(db) -> None:
 ])
 def test_cvss_v31(vector: str, score: float) -> None:
     assert base_score(vector) == score
+
+
+def test_severity_bands() -> None:
+    assert [severity_for(s) for s in (0, 3.9, 4.0, 7.0, 9.0)] == ["info", "low", "medium", "high", "critical"]
+
+
+# ---------------------------------------------------------------- audit chain
+def test_audit_chain_verifies_and_detects_tampering(db, is_postgres) -> None:
+    from sqlalchemy import text
+
+    from redteam.audit.log import record, verify_chain
+    from redteam.db.models import AuditLog, Organization
+
+    org = Organization(name="A", slug=f"a-{uuid.uuid4().hex[:6]}")
+    db.add(org)
+    db.flush()
+    for i in range(5):
+        record(db, org_id=org.id, actor_type="user", actor_id="u", action=f"test.{i}", details={"i": i,
+                                                                                               "token": "secret"})
+    db.commit()
+    assert verify_chain(db, org.id) == {"valid": True, "entries": 5, "head": verify_chain(db, org.id)["head"]}
+    row = db.query(AuditLog).filter_by(org_id=org.id, seq=3).one()
+    assert row.details["token"] == "[REDACTED]"
+    if is_postgres:
+        with pytest.raises(Exception, match="append-only"):
+            db.execute(text("UPDATE audit_logs SET action='forged' WHERE id=:i"), {"i": row.id})
+            db.flush()
+        db.rollback()
+        # Simulate an attacker with table-owner access who disables the trigger: the hash chain still exposes it.
+        db.execute(text("ALTER TABLE audit_logs DISABLE TRIGGER audit_append_only"))
+        db.execute(text("UPDATE audit_logs SET action='forged' WHERE id=:i"), {"i": row.id})
+        db.execute(text("ALTER TABLE audit_logs ENABLE TRIGGER audit_append_only"))
+    else:
+        db.execute(text("UPDATE audit_logs SET action='forged' WHERE id=:i"), {"i": row.id})
+    db.commit()
+    db.expire_all()
+    result = verify_chain(db, org.id)
+    assert result["valid"] is False and result["first_invalid_seq"] == 3
+
+
+def test_client_ip_ignores_spoofed_forwarded_for_unless_peer_is_trusted(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from redteam.api.deps import client_ip
+    from redteam.config import get_settings
+
+    def req(peer: str, xff: str) -> SimpleNamespace:
+        return SimpleNamespace(client=SimpleNamespace(host=peer), headers={"x-forwarded-for": xff})
+
+    s = get_settings()
+    monkeypatch.setattr(s, "trusted_proxy_cidrs", [])
+    assert client_ip(req("203.0.113.9", "1.2.3.4")) == "203.0.113.9"  # no trusted proxies: header ignored
+    monkeypatch.setattr(s, "trusted_proxy_cidrs", ["172.18.0.0/16"])
+    assert client_ip(req("203.0.113.9", "1.2.3.4")) == "203.0.113.9"  # untrusted peer cannot claim an address
+    # Through the portal proxy: the attacker-supplied left-most value is skipped, the proxy-observed one is used.
+    assert client_ip(req("172.18.0.5", "6.6.6.6, 198.51.100.7")) == "198.51.100.7"
+    assert client_ip(req("172.18.0.5", "")) == "172.18.0.5"
