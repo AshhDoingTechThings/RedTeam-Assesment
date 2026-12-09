@@ -141,3 +141,40 @@ Generate PDF, HTML or JSON from the operation page. Each report includes:
 Sections 8 to 13 each list their categories as tested with findings, tested and passed, or **not tested** with the reason. A domain outside the assessment's scope says *"Not in scope of this assessment - untested"*, never "passed".
 
 Downloads are audited, and the report's SHA-256 is in the `X-Report-SHA256` header and on the Reports page.
+
+## Continuous monitoring
+
+**Continuous Monitoring → New schedule**: choose an authorization, the categories and an interval (1 hour to 30 days). The scheduler checks every 5 minutes and launches due runs. A run stops being scheduled once its authorization expires or is revoked. Renew the authorization to continue.
+
+## Audit
+
+**Audit Logs** lists every security-relevant action:
+- logins and lockouts
+- verifications
+- scope and authorization changes
+- launches, approvals and cancellations
+- evidence views and report downloads
+- triage
+- rejected AI output (`llm.output_rejected`)
+
+**Verify chain** recomputes the organization's hash chain. Any edit or deletion breaks it, and the database also blocks both.
+
+## AI configuration
+
+AI is off by default (`RT_LLM_PROVIDER=none`). Planning and summaries are then fully deterministic.
+
+With `RT_LLM_PROVIDER=anthropic` (model `RT_LLM_MODEL`; credentials from `ANTHROPIC_API_KEY` or an `ant auth login` profile):
+- The Chief agent may reorder or drop planned tasks and explain why. It cannot add tools, targets or categories.
+- An advisory narrative is attached to the executive summary.
+- Target excerpts are redacted and fenced as untrusted data before they are sent. The model never receives credentials. Output containing anything credential-like is discarded and audited.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| Category shows *not tested: tool unavailable* | Install or configure the tool (see [integrations.md](integrations.md)), then retest |
+| *not tested: requires identity* | Add a test identity and select it at launch |
+| Assessment stuck in `awaiting_approval` | An intrusive task is waiting; approve or reject it on the operation page |
+| Request blocked: *private address* | Target resolves to an internal range; it needs an owner-approved `private_network` integration and a scope policy that includes the CIDR |
+| 429 from target, assessment slow | The rate controller is backing off as the target asked. Raise limits only with the target owner's agreement. |
+| Verification fails | Check the DNS TXT name and value, or that the HTTP file is reachable over the public internet without redirects off-host |
