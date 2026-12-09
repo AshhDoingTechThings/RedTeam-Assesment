@@ -119,3 +119,57 @@ def verify_evidence(evidence_id: uuid.UUID, ctx: OrgContext = Depends(require("e
         return {"id": str(e.id), "sha256": e.sha256, "intact": True}
     except (ValueError, FileNotFoundError):
         return {"id": str(e.id), "sha256": e.sha256, "intact": False}
+
+
+@router.get("/attack-surface")
+def attack_surface(project_id: uuid.UUID | None = None, ctx: OrgContext = Depends(require("asset:read")),
+                   db: Session = Depends(get_db)) -> list[dict]:
+    q = select(AttackSurfaceItem).where(AttackSurfaceItem.org_id == ctx.org_id)
+    if project_id:
+        q = q.where(AttackSurfaceItem.project_id == project_id)
+    return [{"id": str(s.id), "asset_id": str(s.asset_id), "kind": s.kind, "method": s.method,
+             "location": s.location, "details": s.details, "first_seen": s.first_seen.isoformat(),
+             "last_seen": s.last_seen.isoformat()} for s in db.execute(q.order_by(AttackSurfaceItem.kind)
+                                                                       .limit(3000)).scalars()]
+
+
+@router.get("/attack-graph")
+def attack_graph(project_id: uuid.UUID, ctx: OrgContext = Depends(require("finding:read")),
+                 db: Session = Depends(get_db)) -> dict:
+    """Asset -> exposed entry point -> weakness -> impact graph built from real findings and surface data."""
+    nodes: list[dict] = [{"id": "internet", "type": "source", "label": "Internet / unauthenticated attacker"}]
+    edges: list[dict] = []
+    assets = db.execute(select(Asset).where(Asset.org_id == ctx.org_id, Asset.project_id == project_id)).scalars().all()
+    findings = db.execute(select(Finding).where(Finding.org_id == ctx.org_id, Finding.project_id == project_id,
+                                                Finding.status.in_([FindingStatus.open, FindingStatus.in_remediation]))
+                          ).scalars().all()
+    surface = Counter((str(s.asset_id), s.kind) for s in db.execute(
+        select(AttackSurfaceItem).where(AttackSurfaceItem.project_id == project_id)).scalars())
+    impacts = {"confirmed": "Proven data access", "validated": "Exploitable weakness"}
+    for a in assets:
+        nid = f"asset:{a.id}"
+        nodes.append({"id": nid, "type": "asset", "label": a.name, "asset_type": a.asset_type.value,
+                      "criticality": a.criticality.value, "routes": surface.get((str(a.id), "route"), 0),
+                      "api_operations": surface.get((str(a.id), "api_operation"), 0)})
+        edges.append({"source": "internet", "target": nid, "label": "reachable"})
+    for f in findings:
+        if f.severity.value == "info":
+            continue
+        fid = f"finding:{f.id}"
+        nodes.append({"id": fid, "type": "finding", "label": f.title, "severity": f.severity.value,
+                      "verification": f.verification.value, "finding_id": str(f.id)})
+        edges.append({"source": f"asset:{f.asset_id}" if f.asset_id else "internet", "target": fid,
+                      "label": f.endpoint[:60]})
+        if f.verification.value in impacts and f.severity.value in ("medium", "high", "critical"):
+            iid = f"impact:{f.verification.value}:{f.category}"
+            if not any(n["id"] == iid for n in nodes):
+                nodes.append({"id": iid, "type": "impact",
+                              "label": f"{impacts[f.verification.value]} ({f.category.split('.')[0]})"})
+            edges.append({"source": fid, "target": iid, "label": f.verification.value})
+    return {"nodes": nodes, "edges": edges}
+
+
+@router.get("/remediation", response_model=list[RemediationOut])
+def list_remediation(ctx: OrgContext = Depends(require("finding:read")), db: Session = Depends(get_db)):
+    return db.execute(select(RemediationTask).where(RemediationTask.org_id == ctx.org_id)
+                      .order_by(RemediationTask.created_at.desc()).limit(1000)).scalars().all()
