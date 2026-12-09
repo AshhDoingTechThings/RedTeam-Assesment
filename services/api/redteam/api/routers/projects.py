@@ -223,3 +223,78 @@ def sign_authorization(project_id: uuid.UUID, body: AuthorizationIn, request: Re
     _audit(db, ctx, request, "authorization.signed", "authorization", auth.id,
            {"record_hash": auth.record_hash, "expires_at": auth.expires_at.isoformat()})
     return auth
+
+
+@router.get("/authorizations/{auth_id}/verify")
+def verify_authorization(auth_id: uuid.UUID, ctx: OrgContext = Depends(require("project:read")),
+                         db: Session = Depends(get_db)) -> dict:
+    auth = get_or_404(db, Authorization, auth_id, ctx.org_id)
+    exp = auth.expires_at if auth.expires_at.tzinfo else auth.expires_at.replace(tzinfo=UTC)
+    return {"id": str(auth.id), "signature_valid": verify_record(auth), "record_hash": auth.record_hash,
+            "revoked": auth.revoked_at is not None, "expired": exp <= utcnow()}
+
+
+@router.post("/authorizations/{auth_id}/revoke", response_model=AuthorizationOut)
+def revoke_authorization(auth_id: uuid.UUID, request: Request,
+                         ctx: OrgContext = Depends(require("authorization:revoke")), db: Session = Depends(get_db)):
+    auth = get_or_404(db, Authorization, auth_id, ctx.org_id)
+    if auth.revoked_at is None:
+        auth.revoked_at, auth.revoked_by = utcnow(), ctx.user_id
+        _audit(db, ctx, request, "authorization.revoked", "authorization", auth.id)
+    return auth
+
+
+# ---------------------------------------------------------------- test identities
+def _iout(db: Session, i: TestIdentity) -> IdentityOut:
+    out = IdentityOut.model_validate(i)
+    if i.credential_ref_id:
+        ref = db.get(CredentialReference, i.credential_ref_id)
+        out.credential_fingerprint = ref.fingerprint if ref and ref.revoked_at is None else "revoked"
+    return out
+
+
+@router.get("/projects/{project_id}/identities", response_model=list[IdentityOut])
+def list_identities(project_id: uuid.UUID, ctx: OrgContext = Depends(require("project:read")),
+                    db: Session = Depends(get_db)):
+    rows = db.execute(select(TestIdentity).where(TestIdentity.org_id == ctx.org_id,
+                                                 TestIdentity.project_id == project_id)).scalars().all()
+    return [_iout(db, i) for i in rows]
+
+
+@router.post("/projects/{project_id}/identities", response_model=IdentityOut, status_code=201)
+def create_identity(project_id: uuid.UUID, body: IdentityIn, request: Request,
+                    ctx: OrgContext = Depends(require("identity:write")), db: Session = Depends(get_db)):
+    get_or_404(db, Project, project_id, ctx.org_id)
+    if body.auth_type != "none" and not body.secret:
+        raise HTTPException(422, "a credential is required for this auth type")
+    if body.auth_type == "header" and not body.header_name:
+        raise HTTPException(422, "header_name is required for header auth")
+    ref = None
+    if body.auth_type != "none":
+        ref = store_secret(db, org_id=ctx.org_id, kind=body.auth_type, value=body.secret, created_by=ctx.user_id,
+                           expires_at=body.expires_at)
+    i = TestIdentity(org_id=ctx.org_id, project_id=project_id, name=body.name, role_label=body.role_label,
+                     auth_type=body.auth_type, header_name=body.header_name,
+                     credential_ref_id=ref.id if ref else None, expires_at=body.expires_at)
+    db.add(i)
+    db.flush()
+    _audit(db, ctx, request, "identity.created", "test_identity", i.id,
+           {"name": i.name, "auth_type": i.auth_type, "fingerprint": ref.fingerprint if ref else ""})
+    return _iout(db, i)
+
+
+@router.delete("/identities/{identity_id}", status_code=204)
+def deactivate_identity(identity_id: uuid.UUID, request: Request,
+                        ctx: OrgContext = Depends(require("identity:write")), db: Session = Depends(get_db)) -> None:
+    i = get_or_404(db, TestIdentity, identity_id, ctx.org_id)
+    i.active = False
+    if i.credential_ref_id:
+        revoke_secret(db, i.credential_ref_id, ctx.org_id)
+    _audit(db, ctx, request, "identity.revoked", "test_identity", i.id)
+
+
+# ---------------------------------------------------------------- integrations
+def _intout(i: Integration) -> IntegrationOut:
+    out = IntegrationOut.model_validate(i)
+    out.has_credential = i.credential_ref_id is not None
+    return out
