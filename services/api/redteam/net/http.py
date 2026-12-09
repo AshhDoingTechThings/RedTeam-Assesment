@@ -103,3 +103,16 @@ class HttpExchange:
             "redirects": [redact_text(r, keep=keep) for r in self.redirects],
             "elapsed_ms": self.elapsed_ms,
         }
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            dt = email.utils.parsedate_to_datetime(value)
+            return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError):
+            return None
