@@ -222,3 +222,55 @@ def test_semgrep_parser() -> None:
     findings, _errors = parse_semgrep(raw, "/repo", "a1")
     assert findings[0].endpoint == "app.py:12" and findings[0].cwe == "CWE-95" and findings[0].severity == "high"
     assert findings[0].verification == "suspected"
+
+
+def test_trivy_parser() -> None:
+    raw = json.dumps({"Results": [{"Target": "requirements.txt", "Vulnerabilities": [{
+        "VulnerabilityID": "CVE-2023-0001", "PkgName": "requests", "InstalledVersion": "2.0.0",
+        "FixedVersion": "2.31.0", "Severity": "HIGH", "Title": "x",
+        "CVSS": {"nvd": {"V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"}}}],
+        "Misconfigurations": [{"ID": "DS002", "Title": "root user", "Severity": "MEDIUM", "Status": "FAIL"}]}]}).encode()
+    f = parse_trivy(raw, "a1")
+    assert f[0].type_key == "vulnerable_dependency" and "2.31.0" in (f[0].remediation or "")
+    assert f[1].type_key == "iac_misconfiguration"
+
+
+def test_gitleaks_parser_never_keeps_secret_values() -> None:
+    raw = json.dumps([{"RuleID": "aws-access-token", "Description": "AWS key", "File": "/repo/config.py",
+                       "StartLine": 3, "Secret": "AKIAREALSECRETVALUE1", "Match": "key=AKIAREALSECRETVALUE1",
+                       "Commit": "abcdef1234567890"}]).encode()
+    f = parse_gitleaks(raw, "/repo", "a1")
+    assert "AKIAREALSECRETVALUE1" not in json.dumps([e.data for e in f[0].evidence]) + f[0].description
+
+
+def test_nuclei_and_zap_parsers() -> None:
+    raw = (json.dumps({"template-id": "exposed-panel", "info": {"name": "Panel", "severity": "medium"},
+                       "matched-at": "https://app/x", "host": "https://app"}) + "\n").encode()
+    assert parse_nuclei(raw, "a1", "web.dast_active")[0].severity == "medium"
+    z = parse_zap_alerts([{"alert": "XSS", "riskcode": "3", "confidence": "2", "cweid": "79", "url": "https://app/q",
+                           "method": "GET", "pluginId": "40012"}], "a1", "web.dast_active")
+    assert z[0].severity == "high" and z[0].cwe == "CWE-79" and z[0].verification == "suspected"
+
+
+def test_missing_external_tools_report_not_installed() -> None:
+    reg = get_registry()
+    for name in ("semgrep", "trivy", "gitleaks", "nuclei", "zap"):
+        h: HealthStatus = reg.get(name).health_check()
+        if not h.available:
+            assert h.status in ("not_installed", "error") and h.detail
+
+
+# ---------------------------------------------------------------- policy engine
+def _eval(p: TaskProposal, cats=("web.headers", "web.exposure", "auth.session_invalidation"), identities=1):
+    return evaluate(p, guard=ScopeGuard(lab_snapshot()), registry=get_registry(), assessment_categories=list(cats),
+                    identity_count=identities, environment="staging", tool_health={})
+
+
+def test_policy_blocks_out_of_scope_and_unselected() -> None:
+    ok = _eval(TaskProposal("web", "rt-web-config", "web.headers", "a1", "http://127.0.0.1:9/"))
+    assert ok.allowed and not ok.requires_approval
+    assert not _eval(TaskProposal("web", "rt-web-config", "web.headers", "a1", "http://169.254.169.254/")).allowed
+    assert not _eval(TaskProposal("web", "rt-web-config", "web.headers", "a1", "http://127.0.0.1:9/"),
+                     cats=("web.exposure",)).allowed
+    assert not _eval(TaskProposal("web", "bash", "web.headers", "a1", "http://127.0.0.1:9/")).allowed
+    assert not _eval(TaskProposal("web", "rt-web-config", "web.headers", "other-asset", "http://127.0.0.1:9/")).allowed
