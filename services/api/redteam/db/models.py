@@ -241,3 +241,129 @@ class Asset(IdMixin, TimestampMixin, Base):
     verified_at: Mapped[datetime | None] = mapped_column(nullable=True)
     integration_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("integrations.id"), nullable=True)
     attributes: Mapped[dict[str, Any]] = mapped_column(default=dict)
+
+
+class DomainVerification(IdMixin, TimestampMixin, Base):
+    __tablename__ = "domain_verifications"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    asset_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    method: Mapped[VerificationMethod] = mapped_column(_enum(VerificationMethod))
+    hostname: Mapped[str] = mapped_column(String(255))
+    token: Mapped[str] = mapped_column(String(128))
+    status: Mapped[VerificationStatus] = mapped_column(
+        _enum(VerificationStatus), default=VerificationStatus.pending
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_checked_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    failure_reason: Mapped[str] = mapped_column(String(500), default="")
+    document_reference: Mapped[str] = mapped_column(String(500), default="")
+    requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+class ScopePolicy(IdMixin, TimestampMixin, Base):
+    __tablename__ = "scope_policies"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    environment: Mapped[Environment] = mapped_column(_enum(Environment), default=Environment.staging)
+    asset_ids: Mapped[list[Any]] = mapped_column(default=list)
+    allowed_hosts: Mapped[list[Any]] = mapped_column(default=list)
+    allowed_ports: Mapped[list[Any]] = mapped_column(default=list)
+    allowed_path_prefixes: Mapped[list[Any]] = mapped_column(default=list)
+    excluded_paths: Mapped[list[Any]] = mapped_column(default=list)
+    allowed_categories: Mapped[list[Any]] = mapped_column(default=list)
+    max_requests_per_second: Mapped[float] = mapped_column(Float, default=2.0)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=2)
+    max_requests_total: Mapped[int] = mapped_column(Integer, default=2000)
+    allow_private_network: Mapped[bool] = mapped_column(Boolean, default=False)
+    private_cidrs: Mapped[list[Any]] = mapped_column(default=list)
+    valid_days: Mapped[int] = mapped_column(Integer, default=7)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+class Authorization(IdMixin, Base):
+    """Immutable, signed authorization record. Content columns can never be updated (DB trigger on
+    PostgreSQL + no update path in the API); only ``revoked_at``/``revoked_by`` may be set once."""
+
+    __tablename__ = "authorizations"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    scope_policy_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("scope_policies.id"))
+    responsible_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    statement: Mapped[str] = mapped_column(Text)
+    scope_snapshot: Mapped[dict[str, Any]] = mapped_column()
+    record_hash: Mapped[str] = mapped_column(String(64))
+    signature: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    valid_from: Mapped[datetime] = mapped_column()
+    expires_at: Mapped[datetime] = mapped_column()
+    revoked_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    revoked_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+# ---------------------------------------------------------------- credentials & integrations
+class CredentialReference(IdMixin, TimestampMixin, Base):
+    """Encrypted vault entry. The plaintext never leaves the secrets broker except sealed for a scanner job."""
+
+    __tablename__ = "credential_references"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(40))  # bearer_token, cookie, header, basic, dsn, api_key, aws
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    key_version: Mapped[int] = mapped_column(Integer, default=1)
+    fingerprint: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+class TestIdentity(IdMixin, TimestampMixin, Base):
+    __tablename__ = "test_identities"
+    __test__ = False  # not a pytest class
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    role_label: Mapped[str] = mapped_column(String(40), default="user")  # anonymous/user/staff/admin
+    auth_type: Mapped[str] = mapped_column(String(20), default="bearer")  # none/bearer/cookie/header/basic
+    header_name: Mapped[str] = mapped_column(String(100), default="")
+    credential_ref_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("credential_references.id"), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    provisioned_by_integration_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("integrations.id"), nullable=True
+    )
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class Integration(IdMixin, TimestampMixin, Base):
+    __tablename__ = "integrations"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(40))  # postgres_audit, aws, test_account_provisioner, github
+    name: Mapped[str] = mapped_column(String(200))
+    config: Mapped[dict[str, Any]] = mapped_column(default=dict)  # non-secret settings only
+    credential_ref_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("credential_references.id"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(30), default="configured")
+    last_health_check_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    last_health_detail: Mapped[str] = mapped_column(String(500), default="")
+
+
+# ---------------------------------------------------------------- assessments & agents
+class Assessment(IdMixin, TimestampMixin, Base):
+    __tablename__ = "assessments"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    authorization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("authorizations.id"))
+    name: Mapped[str] = mapped_column(String(200))
+    objective: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[AssessmentStatus] = mapped_column(_enum(AssessmentStatus), default=AssessmentStatus.draft)
+    categories: Mapped[list[Any]] = mapped_column(default=list)
+    identity_ids: Mapped[list[Any]] = mapped_column(default=list)
+    requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    retest_of_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("assessments.id"), nullable=True)
+    request_count: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    status_detail: Mapped[str] = mapped_column(String(1000), default="")
