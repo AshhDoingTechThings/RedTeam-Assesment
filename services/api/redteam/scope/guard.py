@@ -63,3 +63,32 @@ class ScopeSnapshot:
             valid_from=str(d["valid_from"]),
             expires_at=str(d["expires_at"]),
         )
+
+
+def _parse_dt(s: str) -> datetime:
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def host_matches(host: str, pattern: str) -> bool:
+    host, pattern = host.lower().rstrip("."), pattern.lower().rstrip(".")
+    if pattern.startswith("*."):
+        base = pattern[2:]
+        return host.endswith("." + base) and host != base
+    return host == pattern
+
+
+def normalize_path(path: str) -> str:
+    if not path:
+        return "/"
+    norm = posixpath.normpath(path)
+    if path.endswith("/") and not norm.endswith("/"):
+        norm += "/"
+    return norm if norm.startswith("/") else "/" + norm
+
+
+def path_under(path: str, prefix: str) -> bool:
+    prefix = normalize_path(prefix).rstrip("/")
+    if prefix == "":
+        return True
+    return path == prefix or path.startswith(prefix + "/")
