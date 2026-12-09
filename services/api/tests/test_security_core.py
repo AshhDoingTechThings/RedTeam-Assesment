@@ -113,3 +113,78 @@ def test_scope_dns_check_blocks_private_resolution() -> None:
         g.check_url("http://127.0.0.1/")
     g2 = ScopeGuard(snap(allowed_hosts=("127.0.0.1",), allow_private_network=True, private_cidrs=("127.0.0.1/32",)))
     assert g2.check_url("http://127.0.0.1/").pinned == "127.0.0.1"
+
+
+def test_tampered_authorization_snapshot_rejected() -> None:
+    s = snap()
+    d = {**s.__dict__, "assets": list(s.assets)}
+    sig = sign(snapshot_payload(d, "statement", "user"), AUTH_SIGNATURE_PURPOSE)
+    guard_from_record(d, "statement", "user", sig)
+    widened = {**d, "allowed_hosts": [*d["allowed_hosts"], "evil.com"]}
+    with pytest.raises(ScopeViolation):
+        guard_from_record(widened, "statement", "user", sig)
+
+
+# ---------------------------------------------------------------- redaction
+def test_redaction_masks_secrets_but_keeps_markers() -> None:
+    text = ("Authorization: Bearer abc.def-ghi password=hunter2 AKIAABCDEFGHIJKLMNOP "
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U "
+            "postgres://lab:pw@db/x jane@example.com RTCANARY-abc123")
+    out = redact_text(text, keep=("RTCANARY-abc123",))
+    for leaked in ("abc.def-ghi", "hunter2", "AKIAABCDEFGHIJKLMNOP", "dozjgNry", ":pw@", "jane@example.com"):
+        assert leaked not in out
+    assert "RTCANARY-abc123" in out
+
+
+def test_header_and_object_redaction() -> None:
+    h = redact_headers({"Authorization": "Bearer x", "Cookie": "s=1", "Set-Cookie": "sid=abc; Path=/; HttpOnly",
+                        "Content-Type": "text/html"})
+    assert h["Authorization"] == "[REDACTED]" and h["Cookie"] == "[REDACTED]"
+    assert h["Set-Cookie"].startswith("sid=[REDACTED];") and "HttpOnly" in h["Set-Cookie"]
+    o = redact_obj({"password_hash": "$2b$...", "access_token": "t", "authorization_id": "keep-me", "nested": {
+        "api_key": "k"}})
+    assert o["password_hash"] == "[REDACTED]" and o["access_token"] == "[REDACTED]"
+    assert o["authorization_id"] == "keep-me" and o["nested"]["api_key"] == "[REDACTED]"
+
+
+# ---------------------------------------------------------------- crypto & vault
+def test_envelope_encryption_binds_aad() -> None:
+    blob = encrypt(b"secret", purpose="x", aad=b"org-1")
+    assert decrypt(blob, purpose="x", aad=b"org-1") == b"secret"
+    with pytest.raises(InvalidTag):
+        decrypt(blob, purpose="x", aad=b"org-2")
+    with pytest.raises(InvalidTag):
+        decrypt(blob, purpose="y", aad=b"org-1")
+
+
+def test_vault_release_rules(db) -> None:
+    from redteam.db.models import Organization
+    from redteam.security.vault import SecretUnavailable, release_secret, revoke_secret, store_secret
+
+    o1, o2 = Organization(name="A", slug=f"a-{uuid.uuid4().hex[:6]}"), Organization(name="B", slug=f"b-{uuid.uuid4().hex[:6]}")
+    db.add_all([o1, o2])
+    db.flush()
+    ref = store_secret(db, org_id=o1.id, kind="bearer", value="tok-123", created_by=None)
+    assert b"tok-123" not in ref.ciphertext
+    assert release_secret(db, ref.id, o1.id) == "tok-123"
+    with pytest.raises(SecretUnavailable):
+        release_secret(db, ref.id, o2.id)
+    expired = store_secret(db, org_id=o1.id, kind="bearer", value="old", created_by=None,
+                           expires_at=datetime.now(UTC) - timedelta(minutes=1))
+    with pytest.raises(SecretUnavailable):
+        release_secret(db, expired.id, o1.id)
+    revoke_secret(db, ref.id, o1.id)
+    with pytest.raises(SecretUnavailable):
+        release_secret(db, ref.id, o1.id)
+
+
+# ---------------------------------------------------------------- CVSS
+@pytest.mark.parametrize("vector,score", [
+    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8),
+    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0),
+    ("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", 6.5),
+    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1),
+    ("CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:N/I:N/A:N", 0.0),
+])
+def test_cvss_v31(vector: str, score: float) -> None:
+    assert base_score(vector) == score
