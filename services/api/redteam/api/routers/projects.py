@@ -143,3 +143,83 @@ def list_verifications(asset_id: uuid.UUID, ctx: OrgContext = Depends(require("a
     rows = db.execute(select(DomainVerification).where(DomainVerification.asset_id == a.id)
                       .order_by(DomainVerification.created_at.desc())).scalars().all()
     return [_vout(v, a) for v in rows]
+
+
+@router.post("/assets/{asset_id}/verifications", response_model=VerificationOut, status_code=201)
+def begin_verification(asset_id: uuid.UUID, body: VerificationIn, request: Request,
+                       ctx: OrgContext = Depends(require("verification:write")), db: Session = Depends(get_db)):
+    a = get_or_404(db, Asset, asset_id, ctx.org_id)
+    try:
+        v = start_verification(db, a, VerificationMethod(body.method), ctx.user_id, body.document_reference)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _audit(db, ctx, request, "verification.started", "asset", a.id, {"method": body.method})
+    return _vout(v, a)
+
+
+@router.post("/verifications/{verification_id}/check", response_model=VerificationOut)
+def run_check(verification_id: uuid.UUID, request: Request,
+              ctx: OrgContext = Depends(require("verification:write")), db: Session = Depends(get_db)):
+    v = get_or_404(db, DomainVerification, verification_id, ctx.org_id)
+    a = db.get(Asset, v.asset_id)
+    if v.status == VerificationStatus.verified:
+        return _vout(v, a)
+    approver = v.method == VerificationMethod.documented_authorization and "authorization:create" in ctx.permissions
+    if v.method == VerificationMethod.documented_authorization and v.requested_by == ctx.user_id:
+        approver = approver and ctx.role == "owner"  # four-eyes unless the org owner attests personally
+    ok = check_verification(db, v, a, approver_ok=approver)
+    _audit(db, ctx, request, "verification.checked", "asset", a.id, {"method": v.method.value, "verified": ok,
+                                                                     "reason": v.failure_reason})
+    return _vout(v, a)
+
+
+# ---------------------------------------------------------------- scope policies & authorizations
+@router.get("/projects/{project_id}/scope-policies", response_model=list[ScopePolicyOut])
+def list_policies(project_id: uuid.UUID, ctx: OrgContext = Depends(require("project:read")),
+                  db: Session = Depends(get_db)):
+    return db.execute(select(ScopePolicy).where(ScopePolicy.org_id == ctx.org_id,
+                                                ScopePolicy.project_id == project_id)).scalars().all()
+
+
+@router.post("/projects/{project_id}/scope-policies", response_model=ScopePolicyOut, status_code=201)
+def create_policy(project_id: uuid.UUID, body: ScopePolicyIn, request: Request,
+                  ctx: OrgContext = Depends(require("scope:write")), db: Session = Depends(get_db)):
+    get_or_404(db, Project, project_id, ctx.org_id)
+    for aid in body.asset_ids:
+        a = get_or_404(db, Asset, aid, ctx.org_id)
+        if a.project_id != project_id:
+            raise HTTPException(422, "asset belongs to another project")
+    data = body.model_dump()
+    data["asset_ids"] = [str(x) for x in body.asset_ids]
+    data["environment"] = Environment(body.environment)
+    p = ScopePolicy(org_id=ctx.org_id, project_id=project_id, created_by=ctx.user_id, **data)
+    db.add(p)
+    db.flush()
+    _audit(db, ctx, request, "scope_policy.created", "scope_policy", p.id,
+           {"hosts": body.allowed_hosts, "categories": body.allowed_categories})
+    return p
+
+
+@router.get("/authorizations", response_model=list[AuthorizationOut])
+def list_authorizations(project_id: uuid.UUID | None = None, ctx: OrgContext = Depends(require("project:read")),
+                        db: Session = Depends(get_db)):
+    q = select(Authorization).where(Authorization.org_id == ctx.org_id)
+    if project_id:
+        q = q.where(Authorization.project_id == project_id)
+    return db.execute(q.order_by(Authorization.created_at.desc())).scalars().all()
+
+
+@router.post("/projects/{project_id}/authorizations", response_model=AuthorizationOut, status_code=201)
+def sign_authorization(project_id: uuid.UUID, body: AuthorizationIn, request: Request,
+                       ctx: OrgContext = Depends(require("authorization:create")), db: Session = Depends(get_db)):
+    policy = get_or_404(db, ScopePolicy, body.scope_policy_id, ctx.org_id)
+    if policy.project_id != project_id:
+        raise HTTPException(422, "scope policy belongs to another project")
+    try:
+        auth = create_authorization(db, policy, responsible_user_id=ctx.user_id, statement=body.statement,
+                                    valid_days=body.valid_days)
+    except (AuthorizationError, ScopeViolation, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _audit(db, ctx, request, "authorization.signed", "authorization", auth.id,
+           {"record_hash": auth.record_hash, "expires_at": auth.expires_at.isoformat()})
+    return auth
