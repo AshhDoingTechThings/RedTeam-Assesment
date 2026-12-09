@@ -298,3 +298,81 @@ def _intout(i: Integration) -> IntegrationOut:
     out = IntegrationOut.model_validate(i)
     out.has_credential = i.credential_ref_id is not None
     return out
+
+
+@router.get("/integrations", response_model=list[IntegrationOut])
+def list_integrations(ctx: OrgContext = Depends(require("org:read")), db: Session = Depends(get_db)):
+    return [_intout(i) for i in db.execute(select(Integration).where(Integration.org_id == ctx.org_id)).scalars()]
+
+
+@router.post("/integrations", response_model=IntegrationOut, status_code=201)
+def create_integration(body: IntegrationIn, request: Request, ctx: OrgContext = Depends(require("integration:write")),
+                       db: Session = Depends(get_db)):
+    config = {k: v for k, v in body.config.items() if k in ("cidrs", "region", "account_id", "note", "provision_url")}
+    status = "configured"
+    if body.kind == "private_network":
+        import ipaddress
+
+        try:
+            config["cidrs"] = [str(ipaddress.ip_network(c, strict=False)) for c in config.get("cidrs", [])]
+        except ValueError as exc:
+            raise HTTPException(422, f"invalid CIDR: {exc}") from exc
+        if not config["cidrs"]:
+            raise HTTPException(422, "private_network integrations need at least one CIDR")
+        # Only org owners may approve private network access; anyone else's request stays pending.
+        status = "approved" if ctx.role == "owner" else "pending_approval"
+    ref = None
+    if body.secret:
+        ref = store_secret(db, org_id=ctx.org_id, kind={"postgres_audit": "dsn", "aws": "aws"}.get(body.kind, "api_key"),
+                           value=body.secret, created_by=ctx.user_id)
+    i = Integration(org_id=ctx.org_id, kind=body.kind, name=body.name, config=config,
+                    credential_ref_id=ref.id if ref else None, status=status)
+    db.add(i)
+    db.flush()
+    _audit(db, ctx, request, "integration.created", "integration", i.id, {"kind": body.kind, "status": status})
+    return _intout(i)
+
+
+@router.post("/integrations/{integration_id}/approve", response_model=IntegrationOut)
+def approve_integration(integration_id: uuid.UUID, request: Request, ctx: OrgContext = Depends(require("org:manage")),
+                        db: Session = Depends(get_db)):
+    i = get_or_404(db, Integration, integration_id, ctx.org_id)
+    i.status = "approved"
+    _audit(db, ctx, request, "integration.approved", "integration", i.id, {"kind": i.kind})
+    return _intout(i)
+
+
+# ---------------------------------------------------------------- canaries
+@router.get("/projects/{project_id}/canaries", response_model=list[CanaryOut])
+def list_canaries(project_id: uuid.UUID, ctx: OrgContext = Depends(require("project:read")),
+                  db: Session = Depends(get_db)):
+    return db.execute(select(CanaryResource).where(CanaryResource.org_id == ctx.org_id,
+                                                   CanaryResource.project_id == project_id)).scalars().all()
+
+
+@router.post("/projects/{project_id}/canaries", response_model=CanaryOut, status_code=201)
+def create_canary(project_id: uuid.UUID, body: CanaryIn, request: Request,
+                  ctx: OrgContext = Depends(require("canary:write")), db: Session = Depends(get_db)):
+    asset = get_or_404(db, Asset, body.asset_id, ctx.org_id)
+    owner = get_or_404(db, TestIdentity, body.owner_identity_id, ctx.org_id)
+    if asset.project_id != project_id or owner.project_id != project_id:
+        raise HTTPException(422, "asset and owner identity must belong to this project")
+    for ident in body.expected_access:
+        if ident != "anonymous":
+            get_or_404(db, TestIdentity, uuid.UUID(ident), ctx.org_id)
+    if not body.resource_url and not (body.create_request.get("url") and body.read_url_template):
+        raise HTTPException(422, "provide resource_url, or create_request.url plus read_url_template")
+    marker = body.marker or f"RTCANARY-{secrets.token_hex(10)}"
+    if db.execute(select(CanaryResource.id).where(CanaryResource.project_id == project_id,
+                                                  CanaryResource.marker == marker)).first():
+        raise HTTPException(409, "a canary with this marker already exists in this project")
+    c = CanaryResource(org_id=ctx.org_id, project_id=project_id, asset_id=asset.id, name=body.name, kind=body.kind,
+                       marker=marker, resource_url=body.resource_url, read_url_template=body.read_url_template,
+                       create_request={k: v for k, v in body.create_request.items()
+                                       if k in ("method", "url", "body", "content_type", "id_json_path")},
+                       cleanup_url_template=body.cleanup_url_template, owner_identity_id=owner.id,
+                       expected_access=dict(body.expected_access))
+    db.add(c)
+    db.flush()
+    _audit(db, ctx, request, "canary.registered", "canary", c.id, {"name": c.name})
+    return c
