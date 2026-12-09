@@ -59,3 +59,120 @@ def setup_target(api, lab) -> dict:
         "statement": "I own the AcmeNotes lab application and authorize RED TEAM AI to test it within this scope."})
     assert auth.status_code == 201, auth.text
     return {"project": pid, "asset": asset["id"], "ids": ids, "auth": auth.json()["id"]}
+
+
+def test_full_assessment_lifecycle(api, lab) -> None:
+    t = setup_target(api, lab)
+    r = api.post("/api/v1/orgs/{org}/assessments", {
+        "authorization_id": t["auth"], "name": "Lab baseline", "objective": "Baseline security assessment",
+        "categories": CATEGORIES, "identity_ids": list(t["ids"].values())})
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    detail = api.get(f"/api/v1/orgs/{{org}}/assessments/{aid}").json()
+    assert detail["assessment"]["status"] == "awaiting_approval", detail["assessment"]
+    tasks = {(x["tool"], x["category"]): x for x in detail["tasks"]}
+    assert tasks[("rt-discovery", "recon.discovery")]["status"] == "succeeded"
+    assert tasks[("rt-api-security", "api.security")]["status"] == "succeeded"  # planned after recon found the spec
+    assert tasks[("rt-session-invalidation", "auth.session_invalidation")]["status"] == "awaiting_approval"
+    # Nothing outside the scope was ever requested: no lab control endpoint, no external partner link.
+    assert not any("__lab" in req for req in lab.requests)
+    assert not any(req.startswith("POST /logout") for req in lab.requests)  # intrusive task waited for approval
+
+    approval = next(a for a in detail["approvals"] if a["status"] == "pending")
+    viewer_denied = api.post(f"/api/v1/orgs/{{org}}/approvals/{approval['id']}/decision", {"approve": True},
+                             headers={"X-CSRF-Token": "wrong"})
+    assert viewer_denied.status_code == 403
+    d = api.post(f"/api/v1/orgs/{{org}}/approvals/{approval['id']}/decision",
+                 {"approve": True, "comment": "Test identity alice may be logged out"})
+    assert d.status_code == 200, d.text
+    detail = api.get(f"/api/v1/orgs/{{org}}/assessments/{aid}").json()
+    assert detail["assessment"]["status"] == "completed", detail["assessment"]
+    coverage = {c["category"]: c for c in detail["agent_run"]["coverage"]}
+    assert all(c["tested"] for c in coverage.values()), coverage
+
+    findings = api.get(f"/api/v1/orgs/{{org}}/findings?assessment_id={aid}").json()
+    by_type = {f["type_key"]: f for f in findings}
+    expected = {"missing_csp", "missing_clickjacking_protection", "server_version_disclosure",
+                "cors_arbitrary_origin_credentials", "exposed_git_repository", "exposed_env_file",
+                "api_missing_authentication", "api_excessive_data_exposure", "synthetic_data_exposure",
+                "broken_function_level_authorization", "session_not_invalidated_on_logout", "cookie_missing_httponly"}
+    assert expected <= set(by_type), sorted(by_type)
+    # Site-wide weaknesses are one finding per origin with every affected URL recorded, not one per page.
+    for site_wide in ("missing_csp", "missing_clickjacking_protection", "cors_arbitrary_origin_credentials"):
+        assert sum(f["type_key"] == site_wide for f in findings) == 1, site_wide
+    assert by_type["missing_csp"]["endpoint"] == lab.url
+    assert len(by_type["missing_csp"]["affected_endpoints"]) >= 2
+    assert by_type["missing_csp"]["occurrences"] == 1
+    assert by_type["synthetic_data_exposure"]["verification"] == "confirmed"
+    assert by_type["synthetic_data_exposure"]["exposure_class"] == "verified_synthetic_data_access"
+    assert by_type["broken_function_level_authorization"]["exposure_class"] == "confirmed_authorization_failure"
+    assert by_type["session_not_invalidated_on_logout"]["verification"] == "confirmed"
+    assert by_type["api_missing_authentication"]["verification"] == "validated"
+    assert by_type["api_excessive_data_exposure"]["verification"] == "suspected"
+    assert by_type["api_excessive_data_exposure"]["confidence"] != "high"
+    assert lab.state.notes == {}, "synthetic canary record must be cleaned up"
+
+    # Evidence: stored encrypted, integrity verifiable, minimal and redacted.
+    f = api.get(f"/api/v1/orgs/{{org}}/findings/{by_type['synthetic_data_exposure']['id']}").json()
+    ev = f["evidence"][0]
+    assert api.get(f"/api/v1/orgs/{{org}}/evidence/{ev['id']}/verify").json()["intact"] is True
+    content = api.get(f"/api/v1/orgs/{{org}}/evidence/{ev['id']}/content")
+    body = content.text
+    assert content.headers["x-evidence-sha256"] == ev["sha256"]
+    assert "RTCANARY-" in body  # marker kept: the claim is verifiable
+    for secret in ("alice-token", "bob-token", "admin-token"):
+        assert secret not in body
+    all_evidence = api.get(f"/api/v1/orgs/{{org}}/evidence?assessment_id={aid}").json()
+    raw = json.dumps(all_evidence)
+    assert "alice-token" not in raw and "lab-synthetic" not in raw and "lab-not-a-real-key" not in raw
+
+    # Reports in all formats.
+    for fmt, magic in (("pdf", b"%PDF"), ("html", b"<!DOCTYPE html>"), ("json", b"{")):
+        rep = api.post(f"/api/v1/orgs/{{org}}/assessments/{aid}/reports", {"format": fmt})
+        assert rep.status_code == 201, rep.text
+        dl = api.get(f"/api/v1/orgs/{{org}}/reports/{rep.json()['id']}/download")
+        assert dl.status_code == 200 and dl.content.startswith(magic)
+        if fmt == "json":
+            report = dl.json()
+            assert report["authorization"]["signature_valid"] is True
+            assert report["posture"]["rating"] in ("Critical", "Poor")
+            assert {c["status"] for c in report["coverage"]} <= {"tested_findings", "tested_passed",
+                                                                  "partially_tested"}
+            assert all(k in report for k in ("cover", "executive_summary", "scope", "authorization", "architecture",
+                                             "asset_inventory", "methodology", "authentication",
+                                             "authorization_assessment", "api_security", "database_security",
+                                             "data_exposure", "infrastructure", "vulnerability_register",
+                                             "findings", "risk_analysis", "remediation", "retest", "limitations",
+                                             "posture"))
+            assert report["database_security"]["selected"] is False  # untested area clearly marked
+
+    # Remediation tasks and attack graph from real data.
+    rem = api.get("/api/v1/orgs/{org}/remediation").json()
+    assert len(rem) >= 5
+    graph = api.get(f"/api/v1/orgs/{{org}}/attack-graph?project_id={t['project']}").json()
+    assert any(n["type"] == "impact" for n in graph["nodes"])
+
+    # Tamper-evident audit trail.
+    verify = api.get("/api/v1/orgs/{org}/audit-logs/verify").json()
+    assert verify["valid"] is True and verify["entries"] > 20
+    actions = {e["action"] for e in api.get("/api/v1/orgs/{org}/audit-logs").json()}
+    assert {"authorization.signed", "approval.granted", "task.dispatched", "assessment.completed"} <= actions
+    assert "alice-token" not in json.dumps(api.get("/api/v1/orgs/{org}/audit-logs").json())
+
+    # Remediate (lab secure mode) and retest.
+    lab.state.secure = True
+    lab.state.revoked.clear()
+    rt = api.post(f"/api/v1/orgs/{{org}}/assessments/{aid}/retest")
+    assert rt.status_code == 201, rt.text
+    rdetail = api.get(f"/api/v1/orgs/{{org}}/assessments/{rt.json()['id']}").json()
+    if rdetail["assessment"]["status"] == "awaiting_approval":
+        ap = next(a for a in rdetail["approvals"] if a["status"] == "pending")
+        api.post(f"/api/v1/orgs/{{org}}/approvals/{ap['id']}/decision", {"approve": True}).raise_for_status()
+        rdetail = api.get(f"/api/v1/orgs/{{org}}/assessments/{rt.json()['id']}").json()
+    assert rdetail["assessment"]["status"] == "completed", rdetail["assessment"]
+    after = {f["type_key"]: f for f in api.get(f"/api/v1/orgs/{{org}}/findings?project_id={t['project']}").json()}
+    for fixed in ("exposed_git_repository", "exposed_env_file", "cors_arbitrary_origin_credentials",
+                  "synthetic_data_exposure", "broken_function_level_authorization", "api_missing_authentication",
+                  "session_not_invalidated_on_logout", "missing_csp"):
+        assert after[fixed]["status"] == "fixed", (fixed, after[fixed]["status"], after[fixed]["retest_result"])
+        assert after[fixed]["retest_result"] == "fixed"
