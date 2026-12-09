@@ -236,3 +236,84 @@ class AuthorizationOut(ORM):
     valid_from: datetime
     expires_at: datetime
     revoked_at: datetime | None
+
+
+class IdentityIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    role_label: Literal["anonymous", "user", "staff", "admin"] = "user"
+    auth_type: Literal["none", "bearer", "cookie", "header", "basic"] = "bearer"
+    header_name: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9-]*$")
+    secret: str = Field(default="", max_length=8000)
+    expires_at: datetime | None = None
+
+
+class IdentityOut(ORM):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    name: str
+    role_label: str
+    auth_type: str
+    header_name: str
+    expires_at: datetime | None
+    active: bool
+    credential_fingerprint: str = ""
+    created_at: datetime
+
+
+class IntegrationIn(BaseModel):
+    kind: Literal["postgres_audit", "aws", "private_network", "test_account_provisioner"]
+    name: str = Field(min_length=1, max_length=200)
+    config: dict[str, Any] = Field(default_factory=dict)
+    secret: str = Field(default="", max_length=8000)
+
+
+class IntegrationOut(ORM):
+    id: uuid.UUID
+    kind: str
+    name: str
+    config: dict[str, Any]
+    status: str
+    last_health_check_at: datetime | None
+    last_health_detail: str
+    has_credential: bool = False
+    created_at: datetime
+
+
+class CanaryIn(BaseModel):
+    asset_id: uuid.UUID
+    name: str = Field(min_length=1, max_length=200)
+    kind: Literal["object", "function"] = "object"
+    marker: str | None = Field(default=None, min_length=12, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    resource_url: str = Field(default="", max_length=1000)
+    read_url_template: str = Field(default="", max_length=1000)
+    create_request: dict[str, Any] = Field(default_factory=dict)
+    cleanup_url_template: str = Field(default="", max_length=1000)
+    owner_identity_id: uuid.UUID
+    expected_access: dict[str, Literal["allow", "deny"]] = Field(default_factory=dict)
+
+
+class CanaryOut(ORM):
+    id: uuid.UUID
+    asset_id: uuid.UUID
+    name: str
+    kind: str
+    marker: str
+    resource_url: str
+    read_url_template: str
+    create_request: dict[str, Any]
+    cleanup_url_template: str
+    owner_identity_id: uuid.UUID
+    expected_access: dict[str, Any]
+    status: str
+    last_result: dict[str, Any]
+    cleaned_up_at: datetime | None
+    created_at: datetime
+
+
+# ---------------------------------------------------------------- assessments
+class AssessmentIn(BaseModel):
+    authorization_id: uuid.UUID
+    name: str = Field(min_length=1, max_length=200)
+    objective: str = Field(default="", max_length=4000)
+    categories: list[str] = Field(min_length=1)
+    identity_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
