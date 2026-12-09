@@ -150,3 +150,47 @@ def test_cross_tenant_access_returns_404_everywhere(api, app) -> None:
     assert intruder.post(f"/api/v1/orgs/{{org}}/projects/{pid}/assets", {
         "asset_type": "web_application", "name": "x", "identifier": "https://x.other-corp.com"}).status_code == 404
     assert pid not in intruder.get("/api/v1/orgs/{org}/projects").text
+
+
+def test_row_level_security_enforced_in_database(api, app, is_postgres) -> None:
+    if not is_postgres:
+        pytest.skip("RLS is a PostgreSQL feature")
+    from redteam.db.base import session_factory, set_tenant_context
+    from redteam.db.models import AuditLog, Project
+
+    api.register("owner@acme-security.com")
+    pid = uuid.UUID(api.post("/api/v1/orgs/{org}/projects", {"name": "A"}).json()["id"])
+    org_a = uuid.UUID(api.org_id)
+    other = Api(app)
+    other.register("b@other-corp.com", org="Bravo Corp")
+    org_b = uuid.UUID(other.org_id)
+
+    s = session_factory()()
+    try:
+        set_tenant_context(s, org_b)
+        # Even an unfiltered query (a service-layer bug) cannot see tenant A's rows.
+        assert pid not in {p.id for p in s.execute(select(Project)).scalars()}
+        assert s.get(Project, pid) is None
+        assert all(r.org_id in (org_b, None) for r in s.execute(select(AuditLog)).scalars())
+        s.add(Project(org_id=org_a, name="planted by B"))
+        with pytest.raises(DBAPIError):
+            s.flush()
+        s.rollback()
+        set_tenant_context(s, None)  # no tenant context at all: nothing is visible
+        assert s.execute(select(Project)).scalars().all() == []
+    finally:
+        s.close()
+
+
+def test_audit_log_is_append_only(api, db, is_postgres) -> None:
+    if not is_postgres:
+        pytest.skip("trigger-enforced on PostgreSQL")
+    from sqlalchemy import text
+
+    api.register("owner@acme-security.com")
+    with pytest.raises(DBAPIError):
+        db.execute(text("UPDATE audit_logs SET action = 'tampered'"))
+    db.rollback()
+    with pytest.raises(DBAPIError):
+        db.execute(text("DELETE FROM audit_logs"))
+    db.rollback()
