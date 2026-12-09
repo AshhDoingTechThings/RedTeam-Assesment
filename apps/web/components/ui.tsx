@@ -196,3 +196,45 @@ export function Empty({ title, children }: { title: string; children?: React.Rea
     </div>
   );
 }
+
+export function Table({ className, ...p }: React.TableHTMLAttributes<HTMLTableElement>) {
+  return (
+    <div className="overflow-x-auto">
+      <table className={cn("w-full border-collapse text-left text-[12.5px]", className)} {...p} />
+    </div>
+  );
+}
+export function Th({ className, ...p }: React.ThHTMLAttributes<HTMLTableCellElement>) {
+  return <th className={cn("border-b border-line px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-ink-3", className)} {...p} />;
+}
+export function Td({ className, ...p }: React.TdHTMLAttributes<HTMLTableCellElement>) {
+  return <td className={cn("border-b border-line/60 px-3 py-2 align-top text-ink-2", className)} {...p} />;
+}
+export function Tr({ className, ...p }: React.HTMLAttributes<HTMLTableRowElement>) {
+  return <tr className={cn("hover:bg-panel-2/60", className)} {...p} />;
+}
+
+export function Stat({ label, value, hint, tone }: { label: string; value: React.ReactNode; hint?: React.ReactNode; tone?: "red" | "amber" | "green" | "blue" }) {
+  const color = { red: "text-red-300", amber: "text-amber-300", green: "text-emerald-300", blue: "text-blue-300" }[tone ?? "blue"];
+  return (
+    <Card className="px-4 py-3">
+      <p className="text-[11px] font-medium uppercase tracking-wider text-ink-3">{label}</p>
+      <p className={cn("mt-1 text-2xl font-semibold tabular-nums", tone ? color : "text-ink")}>{value}</p>
+      {hint && <p className="mt-0.5 text-[11px] text-ink-3">{hint}</p>}
+    </Card>
+  );
+}
+
+export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: { key: T; label: React.ReactNode }[]; value: T; onChange: (k: T) => void }) {
+  return (
+    <div role="tablist" className="mb-3 flex gap-1 border-b border-line">
+      {tabs.map((t) => (
+        <button key={t.key} role="tab" aria-selected={value === t.key} onClick={() => onChange(t.key)}
+          className={cn("-mb-px border-b-2 px-3 py-1.5 text-[12.5px] font-medium",
+            value === t.key ? "border-accent text-ink" : "border-transparent text-ink-3 hover:text-ink-2")}>
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}
