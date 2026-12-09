@@ -84,3 +84,30 @@ plan ─▶ policy_gate ─▶ dispatch ─▶ (after recon) replan ─▶ dispa
 - **Confirmed data exposure** is proven only with **canary resources**: synthetic records the customer plants, identified by a marker. An exposure is `confirmed` only when the canary marker is returned to an identity that must not see it. The platform never extracts unrelated data.
 - **Deduplication**: the fingerprint is `(project, finding type, asset, endpoint, dedupe key)`. Site-wide weaknesses such as headers, CORS and cookies use `dedupe_scope="origin"`: one finding per `scheme://host:port`, with the affected URLs listed in `affected_endpoints`.
 - **Evidence objects** are redacted (credentials, tokens, cookies, personal data), encrypted with AES-256-GCM, and stored with their SHA-256 digest. Every view is audited. Anyone with `evidence:read` can check integrity.
+
+## AI safety boundaries
+
+- The orchestrator never runs shell commands. Every action is a typed `TaskProposal` that names a registered adapter, and it must pass `policy.evaluate()`.
+- CLI tools run through `integrations/executor.py`, which:
+  - accepts only an argv list on an allowlist of binaries (no shell)
+  - gives each run a fresh sandbox directory and a scrubbed environment
+  - applies rlimits (CPU, address space, open files, file size, no core dumps) and a timeout
+  - starts each run in its own process group so it can be killed
+  - caps output size
+- Target content (HTML, API specs, tool output) reaches the model only inside fenced, length-capped `<untrusted_target_data>` blocks with an explicit instruction to treat it as data. Model output is schema-validated. `tests/test_prompt_injection.py` runs a compromised model against an injected lab page.
+- The model never receives credentials. Test identities are referenced by id, and secrets are released only to adapters inside sealed envelopes. Model text that contains a stored credential, or anything that looks like one, is rejected and audited as `llm.output_rejected`.
+
+## Frontend (`apps/web`)
+
+- Next.js App Router, React, TypeScript, Tailwind. Charts use Recharts; the attack graph uses React Flow (`@xyflow/react`).
+- Same-origin proxy: the Next server rewrites `/api/*` to `API_INTERNAL_URL`, so session cookies stay `HttpOnly`, `SameSite=Strict`, first-party.
+- CSRF: double-submit token (`rt_csrf` cookie, sent back as `X-CSRF-Token`) on every state-changing request.
+- Security headers (CSP, HSTS, frame-ancestors none, nosniff, referrer policy, permissions policy) come from `next.config.ts`.
+- Navigation has 21 sections. Each page reads live API data; none uses static mock data.
+
+## Observability
+
+- `/healthz` (liveness) and `/readyz` (database connectivity).
+- `/metrics` (Prometheus). It requires a bearer token (`RT_METRICS_TOKEN`). Without a token it returns 404 in staging and production.
+- OpenTelemetry traces go to `RT_OTEL_EXPORTER_ENDPOINT` when it is set.
+- Grafana is provisioned with the Prometheus datasource (compose profile `observability`).
