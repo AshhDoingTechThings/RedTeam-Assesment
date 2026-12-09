@@ -197,3 +197,76 @@ def test_authorization_requires_verified_ownership(api, lab) -> None:
         "scope_policy_id": policy["id"], "confirm": True,
         "statement": "Attempting to authorize testing of a site whose ownership was never verified."})
     assert r.status_code == 422 and "not verified" in r.text
+
+
+def test_cancelled_assessment_stops(api, lab, monkeypatch) -> None:
+    t = setup_target(api, lab)
+    from redteam.orchestrator import graph
+
+    original = graph.Orchestrator._run_task
+    calls = {"n": 0}
+
+    def run_then_cancel(self, task_id):
+        calls["n"] += 1
+        out = original(self, task_id)
+        if calls["n"] == 1:  # emergency stop after the first task
+            from redteam.net.control import ControlChannel
+
+            ControlChannel().cancel(api_assessment["id"])
+        return out
+
+    monkeypatch.setattr(graph.Orchestrator, "_run_task", run_then_cancel)
+    api_assessment: dict = {}
+    from redteam.services import assessments as svc
+
+    real_enqueue = svc.enqueue
+    monkeypatch.setattr("redteam.api.routers.assessments.enqueue", lambda aid, resume=False: None)
+    r = api.post("/api/v1/orgs/{org}/assessments", {"authorization_id": t["auth"], "name": "stop me",
+                                                    "categories": ["recon.discovery", "web.headers", "web.exposure"]})
+    api_assessment.update(r.json())
+    real_enqueue(__import__("uuid").UUID(r.json()["id"]))
+    detail = api.get(f"/api/v1/orgs/{{org}}/assessments/{r.json()['id']}").json()
+    assert detail["assessment"]["status"] == "cancelled"
+    statuses = [x["status"] for x in detail["tasks"]]
+    # Exactly one task ran; nothing was planned or dispatched after the emergency stop.
+    assert calls["n"] == 1
+    assert statuses.count("succeeded") == 1 and set(statuses) <= {"succeeded", "cancelled"}
+    assert not any(req.endswith("/.env") for req in lab.requests)  # the exposure check never started
+
+
+@pytest.mark.parametrize("bad_url", ["http://169.254.169.254/latest", "http://10.0.0.1/", "file:///etc/passwd"])
+def test_canary_or_asset_with_internal_url_never_requested(api, lab, bad_url) -> None:
+    t = setup_target(api, lab)
+    r = api.post(f"/api/v1/orgs/{{org}}/projects/{t['project']}/canaries", {
+        "asset_id": t["asset"], "name": "evil", "owner_identity_id": t["ids"]["alice"], "resource_url": bad_url,
+        "expected_access": {t["ids"]["bob"]: "deny"}})
+    assert r.status_code == 201
+    a = api.post("/api/v1/orgs/{org}/assessments", {"authorization_id": t["auth"], "name": "x",
+                                                    "categories": ["authz.access_control"],
+                                                    "identity_ids": list(t["ids"].values())}).json()
+    detail = api.get(f"/api/v1/orgs/{{org}}/assessments/{a['id']}").json()
+    task = detail["tasks"][0]
+    assert task["status"] == "blocked" and "out of scope" in json.dumps(task["policy_decision"])
+
+
+def test_canary_marker_unique_per_project_not_platform(api, lab, app, db) -> None:
+    from conftest import Api
+
+    from redteam.db.models import CanaryResource, Organization, Project
+
+    t = setup_target(api, lab)
+    dup = api.post(f"/api/v1/orgs/{{org}}/projects/{t['project']}/canaries", {
+        "asset_id": t["asset"], "name": "Again", "kind": "function", "owner_identity_id": t["ids"]["admin"],
+        "marker": "RTCANARY-ADMINFUNCTION01", "resource_url": f"{lab.url}/api/admin/stats", "expected_access": {}})
+    assert dup.status_code == 409  # clean conflict, not a server error
+    # Another tenant may use the same target-defined marker in its own project (no cross-tenant oracle).
+    other = Api(app)
+    other.register("b@other-corp.com", org="Other Corp")
+    ref = db.query(CanaryResource).filter_by(marker="RTCANARY-ADMINFUNCTION01").one()
+    org_b = db.get(Organization, __import__("uuid").UUID(other.org_id))
+    proj_b = Project(org_id=org_b.id, name="B")
+    db.add(proj_b)
+    db.flush()
+    db.add(CanaryResource(org_id=org_b.id, project_id=proj_b.id, asset_id=ref.asset_id, name="B canary", kind="function",
+                          marker="RTCANARY-ADMINFUNCTION01", owner_identity_id=ref.owner_identity_id))
+    db.flush()
