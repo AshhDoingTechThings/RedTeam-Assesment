@@ -670,3 +670,20 @@ def coverage_matrix(categories: list[str], tasks: list[AgentTask]) -> list[dict[
                      "tasks": len(ts), "succeeded": len(done), "findings": findings, "reasons": reasons[:5],
                      "checks_passed": sum(len(t.result_summary.get("checks_passed", [])) for t in done)})
     return rows
+
+
+def deterministic_summary(name: str, findings: list[Finding], coverage: list[dict[str, Any]]) -> dict[str, Any]:
+    confirmed = [f for f in findings if f.verification.value == "confirmed"]
+    high = [f for f in findings if f.severity.value in ("high", "critical")]
+    untested = [c["label"] for c in coverage if not c["tested"]]
+    parts = [f"The assessment '{name}' produced {len(findings)} finding(s): {len(confirmed)} confirmed with "
+             f"evidence and {len(high)} rated high or critical."]
+    if confirmed:
+        parts.append("Confirmed issues include: " + "; ".join(f.title for f in confirmed[:5]) + ".")
+    if untested:
+        parts.append("Areas not tested: " + ", ".join(untested) + ". Absence of findings there is not assurance.")
+    return {"summary": " ".join(parts),
+            "key_risks": [f"{f.title} ({f.severity.value}, {f.verification.value})"
+                          for f in sorted(findings, key=lambda x: -x.risk_score)[:5]],
+            "missing_evidence": [f"{c['label']}: {', '.join(c['reasons'][:2])}" for c in coverage if not c["tested"]][:8]}
+
