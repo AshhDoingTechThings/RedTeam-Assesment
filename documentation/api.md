@@ -108,3 +108,37 @@ Assessment statuses: `queued`, `running`, `awaiting_approval`, `paused`, `comple
 | GET | `/orgs/{org_id}/reports` | `report:read` | |
 | POST | `/orgs/{org_id}/assessments/{id}/reports` | `report:generate` | `{format: pdf\|html\|json}` |
 | GET | `/orgs/{org_id}/reports/{id}/download` | `report:read` | Served as an attachment with `X-Report-SHA256`. HTML reports carry a `default-src 'none'` CSP. Downloads are audited. |
+
+## Platform
+
+| Method | Path | Permission |
+|---|---|---|
+| GET | `/catalog/categories`, `/catalog/tools` (with live health), `/catalog/agents` | any signed-in user |
+| GET | `/orgs/{org_id}/dashboard` | `org:read` |
+| GET | `/orgs/{org_id}/agent-runs` | `assessment:read` |
+| GET | `/orgs/{org_id}/audit-logs`, `/orgs/{org_id}/audit-logs/verify` | `audit:read` |
+| GET / POST | `/orgs/{org_id}/notifications`, `/orgs/{org_id}/notifications/read-all` | `org:read` |
+| GET | `/orgs/{org_id}/monitoring` | `assessment:read` |
+| POST | `/orgs/{org_id}/projects/{id}/monitoring` | `monitoring:write`. Body `{authorization_id, name, categories, identity_ids, interval_hours}` |
+| POST | `/orgs/{org_id}/monitoring/{id}/toggle` | `monitoring:write` |
+
+## Operational endpoints (outside `/api/v1`)
+
+| Path | Notes |
+|---|---|
+| `/healthz` | Liveness |
+| `/readyz` | Database connectivity. Returns 503 when the database is unavailable. |
+| `/metrics` | Prometheus. Requires `Authorization: Bearer $RT_METRICS_TOKEN`. Returns 404 in staging and production when no token is configured. |
+
+## Example: end-to-end with curl
+
+```bash
+API=http://localhost:3000/api/v1   # through the portal proxy
+J=cookies.txt
+curl -sc $J -H 'content-type: application/json' $API/auth/register \
+  -d '{"email":"you@example.com","password":"a-long-unique-passphrase","full_name":"You","organization_name":"Acme"}'
+CSRF=$(awk '$6=="rt_csrf"{print $7}' $J)
+ORG=$(curl -sb $J $API/auth/me | jq -r '.memberships[0].org_id')
+curl -sb $J -H "X-CSRF-Token: $CSRF" -H 'content-type: application/json' \
+  $API/orgs/$ORG/projects -d '{"name":"Web estate"}'
+```
