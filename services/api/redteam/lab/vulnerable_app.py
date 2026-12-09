@@ -212,3 +212,21 @@ def build_app(state: LabState | None = None) -> Starlette:
         Route("/api/notes/{id:int}", note, methods=["GET", "DELETE"]), Route("/api/admin/stats", admin_stats),
         Route("/account", account), Route("/logout", logout, methods=["POST"]),
     ])
+
+
+def main() -> None:
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="AcmeNotes intentionally vulnerable lab (localhost only)")
+    parser.add_argument("--port", type=int, default=8800)
+    parser.add_argument("--token", default="", help="ownership verification token to serve")
+    parser.add_argument("--token-file", default="", help="file holding the verification token (re-read per request)")
+    parser.add_argument("--secure", action="store_true", help="run with all planted flaws fixed")
+    args = parser.parse_args()
+    state = LabState(secure=args.secure, verification_token=args.token, token_file=args.token_file)
+    uvicorn.run(build_app(state), host="127.0.0.1",
+                port=args.port, log_level="warning", server_header=False)
+
+
+if __name__ == "__main__":
+    main()
