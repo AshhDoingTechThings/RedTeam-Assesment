@@ -274,3 +274,83 @@ def test_policy_blocks_out_of_scope_and_unselected() -> None:
                      cats=("web.exposure",)).allowed
     assert not _eval(TaskProposal("web", "bash", "web.headers", "a1", "http://127.0.0.1:9/")).allowed
     assert not _eval(TaskProposal("web", "rt-web-config", "web.headers", "other-asset", "http://127.0.0.1:9/")).allowed
+
+
+def test_policy_requires_approval_for_intrusive_and_checks_canary_urls() -> None:
+    d = _eval(TaskProposal("authn", "rt-session-invalidation", "auth.session_invalidation", "a1",
+                           "http://127.0.0.1:9/", {"protected_url": "http://127.0.0.1:9/account",
+                                                   "logout_url": "http://127.0.0.1:9/logout"}))
+    assert d.allowed and d.requires_approval
+    bad = _eval(TaskProposal("authn", "rt-session-invalidation", "auth.session_invalidation", "a1",
+                             "http://127.0.0.1:9/", {"protected_url": "http://evil.example/",
+                                                     "logout_url": "http://127.0.0.1:9/logout"}))
+    assert not bad.allowed
+
+
+# ---------------------------------------------------------------- database configuration audit
+def test_database_audit_reads_catalog_only(is_postgres) -> None:
+    if not is_postgres:
+        pytest.skip("needs a PostgreSQL target")
+    import psycopg
+
+    from redteam.config import get_settings
+    from redteam.integrations.base import ToolContext, ToolRequest
+    from redteam.integrations.native.database_audit import DatabaseAuditEngine
+    from redteam.policy.catalog import Mode
+
+    url = get_settings().database_url.replace("postgresql+psycopg://", "postgresql://")
+    parts = httpx.URL(url)
+    dsn = f"postgresql://{parts.username}:{parts.password}@127.0.0.1:{parts.port or 5432}{parts.path}"
+    schema = "rt_synthetic_target"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.execute(f"CREATE TABLE {schema}.invoices (id int, tenant_id int, customer text)")
+        conn.execute(f"INSERT INTO {schema}.invoices VALUES (1, 7, 'SYNTHETIC-CUSTOMER-ROW-DO-NOT-READ')")
+        conn.execute(f"CREATE TABLE {schema}.secured (id int, tenant_id int)")
+        conn.execute(f"ALTER TABLE {schema}.secured ENABLE ROW LEVEL SECURITY")
+        conn.execute(f"GRANT SELECT ON {schema}.invoices TO PUBLIC")
+    try:
+        port = parts.port or 5432
+        snap = lab_snapshot(assets=({"id": "db1", "type": "database", "identifier": f"127.0.0.1:{port}",
+                                     "name": "synthetic db", "criticality": "high", "attributes": {}},),
+                            allowed_ports=(port,), allowed_categories=("db.config_audit",))
+        guard = ScopeGuard(snap)
+        ctx = ToolContext(guard=guard, budget=RequestBudget(10), rate=RateController(5, 1), cancel_check=lambda: False,
+                          secrets={"dsn": dsn})
+        req = ToolRequest(task_id="t", assessment_id="a", tool="rt-db-audit", category="db.config_audit",
+                          mode=Mode.passive, asset=dict(snap.assets[0]), target=f"127.0.0.1:{port}",
+                          params={"schemas": [schema]})
+        res = DatabaseAuditEngine().run(req, ctx)
+        assert res.status == "succeeded", res.error
+        by_type = {f.type_key: f for f in res.findings}
+        assert f"{schema}.invoices" in by_type["db_rls_disabled"].description
+        assert f"{schema}.secured" not in by_type["db_rls_disabled"].description
+        assert "SELECT" in by_type["db_excessive_grants"].description
+        dumped = json.dumps([f.__dict__ for f in res.findings], default=str) + json.dumps(res.stats)
+        assert "SYNTHETIC-CUSTOMER-ROW" not in dumped  # never selects from user tables
+        assert f":{parts.password}@" not in dumped and dsn not in dumped  # endpoint recorded without credentials
+
+        # The same DSN pointing outside the authorized scope is refused before any connection is made.
+        ctx.secrets["dsn"] = dsn.replace("127.0.0.1", "10.20.30.40")
+        assert DatabaseAuditEngine().run(req, ctx).status == "blocked"
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_scanner_plane_runs_jobs_without_database_or_master_key(monkeypatch) -> None:
+    """Scanner workers get no DB credentials and no master key; a job must still execute end to end."""
+    from redteam.config import get_settings
+    from redteam.db import base
+    from redteam.workers.jobs import execute_job
+
+    def no_db(*_a, **_k):
+        raise AssertionError("scanner plane touched the database")
+
+    job = _job(tool="rt-web-config", category_key="web.headers")
+    monkeypatch.setattr(base, "get_engine", no_db)
+    monkeypatch.setattr(base, "session_factory", no_db)
+    monkeypatch.setattr(type(get_settings()), "master_key_bytes", property(no_db))
+    out = execute_job(job, transport=httpx.MockTransport(lambda r: httpx.Response(200, text="ok")))
+    assert out["status"] in ("succeeded", "partial"), out
