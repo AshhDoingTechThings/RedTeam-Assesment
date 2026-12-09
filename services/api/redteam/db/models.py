@@ -487,3 +487,139 @@ class Finding(IdMixin, TimestampMixin, Base):
     retest_result: Mapped[str] = mapped_column(String(40), default="")
     retested_at: Mapped[datetime | None] = mapped_column(nullable=True)
     history: Mapped[list[Any]] = mapped_column(default=list)
+
+
+class Evidence(IdMixin, Base):
+    __tablename__ = "evidence"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    finding_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("findings.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(40))  # http_exchange, screenshot, tool_output, canary_check
+    storage_key: Mapped[str] = mapped_column(String(500))
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    content_type: Mapped[str] = mapped_column(String(100), default="application/json")
+    redacted: Mapped[bool] = mapped_column(Boolean, default=True)
+    preview: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    tool_name: Mapped[str] = mapped_column(String(60), default="")
+    tool_version: Mapped[str] = mapped_column(String(60), default="")
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class CanaryResource(IdMixin, TimestampMixin, Base):
+    """Owner-controlled synthetic record used to prove (or disprove) access beyond its permission boundary."""
+
+    __tablename__ = "canary_resources"
+    __table_args__ = (UniqueConstraint("project_id", "marker"),)
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    asset_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(20), default="object")  # object (BOLA) | function (BFLA)
+    # Unique per project only: function markers are defined by the target, and a platform-wide constraint would
+    # both block other tenants and reveal whether another tenant uses a marker.
+    marker: Mapped[str] = mapped_column(String(80))
+    # Either a pre-created resource URL, or a create request run with the owner identity.
+    resource_url: Mapped[str] = mapped_column(String(1000), default="")
+    read_url_template: Mapped[str] = mapped_column(String(1000), default="")
+    create_request: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    cleanup_url_template: Mapped[str] = mapped_column(String(1000), default="")
+    owner_identity_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("test_identities.id"))
+    # {identity_id: "allow" | "deny"}
+    expected_access: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    status: Mapped[str] = mapped_column(String(30), default="registered")
+    last_result: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    cleaned_up_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class Approval(IdMixin, TimestampMixin, Base):
+    __tablename__ = "approvals"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"), index=True)
+    agent_task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"))
+    requested_by_agent: Mapped[str] = mapped_column(String(60))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[ApprovalStatus] = mapped_column(_enum(ApprovalStatus), default=ApprovalStatus.pending)
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    comment: Mapped[str] = mapped_column(Text, default="")
+
+
+class RemediationTask(IdMixin, TimestampMixin, Base):
+    __tablename__ = "remediation_tasks"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    finding_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("findings.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    description: Mapped[str] = mapped_column(Text, default="")
+    root_cause: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[RemediationStatus] = mapped_column(_enum(RemediationStatus), default=RemediationStatus.open)
+    assignee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    due_date: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class Report(IdMixin, Base):
+    __tablename__ = "reports"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"), index=True)
+    format: Mapped[str] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(20), default="ready")
+    storage_key: Mapped[str] = mapped_column(String(500), default="")
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    generated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Notification(IdMixin, Base):
+    __tablename__ = "notifications"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(40))
+    title: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str] = mapped_column(Text, default="")
+    link: Mapped[str] = mapped_column(String(500), default="")
+    read_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class MonitoringSchedule(IdMixin, TimestampMixin, Base):
+    __tablename__ = "monitoring_schedules"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    authorization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("authorizations.id"))
+    name: Mapped[str] = mapped_column(String(200))
+    categories: Mapped[list[Any]] = mapped_column(default=list)
+    identity_ids: Mapped[list[Any]] = mapped_column(default=list)
+    interval_hours: Mapped[int] = mapped_column(Integer, default=24)
+    next_run_at: Mapped[datetime] = mapped_column(default=utcnow)
+    last_assessment_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("assessments.id"), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+class AuditLog(Base):
+    """Append-only, hash-chained audit trail (per organization; org_id NULL = platform chain)."""
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_logs_org_seq", "org_id", "seq"),)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    org_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    seq: Mapped[int] = mapped_column(BigInteger, default=0)
+    actor_type: Mapped[str] = mapped_column(String(20))  # user, agent, system
+    actor_id: Mapped[str] = mapped_column(String(100), default="")
+    action: Mapped[str] = mapped_column(String(100), index=True)
+    resource_type: Mapped[str] = mapped_column(String(60), default="")
+    resource_id: Mapped[str] = mapped_column(String(100), default="")
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    details: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    hash: Mapped[str] = mapped_column(String(64))
+
+
+TENANT_TABLES = [
+    t.name for t in Base.metadata.sorted_tables if "org_id" in t.columns and t.name not in ("memberships",)
+]
