@@ -133,3 +133,106 @@ class VerificationOut(ORM):
     verified_at: datetime | None
     document_reference: str
     instructions: dict[str, str] = {}
+
+
+class ScopePolicyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    environment: Literal["development", "staging", "production"] = "staging"
+    asset_ids: list[uuid.UUID] = Field(min_length=1, max_length=50)
+    allowed_hosts: list[str] = Field(min_length=1, max_length=50)
+    allowed_ports: list[int] = Field(default_factory=list, max_length=20)
+    allowed_path_prefixes: list[str] = Field(default_factory=lambda: ["/"], max_length=50)
+    excluded_paths: list[str] = Field(default_factory=list, max_length=100)
+    allowed_categories: list[str] = Field(min_length=1)
+    max_requests_per_second: float = Field(default=2.0, gt=0, le=50)
+    max_concurrency: int = Field(default=2, ge=1, le=16)
+    max_requests_total: int = Field(default=2000, ge=10, le=200_000)
+    allow_private_network: bool = False
+    private_cidrs: list[str] = Field(default_factory=list, max_length=20)
+    valid_days: int = Field(default=7, ge=1, le=30)
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _hosts(cls, v: list[str]) -> list[str]:
+        out = []
+        for h in v:
+            h = h.strip().lower().rstrip(".")
+            try:
+                ipaddress.ip_address(h)
+                out.append(h)
+                continue
+            except ValueError:
+                pass
+            if not HOST_RE.match(h) or h in ("*", "*.com"):
+                raise ValueError(f"invalid host pattern {h!r}")
+            out.append(h)
+        return out
+
+    @field_validator("allowed_categories")
+    @classmethod
+    def _cats(cls, v: list[str]) -> list[str]:
+        bad = [c for c in v if c not in CATEGORIES]
+        if bad:
+            raise ValueError(f"unknown categories: {bad}")
+        return v
+
+    @field_validator("allowed_ports")
+    @classmethod
+    def _ports(cls, v: list[int]) -> list[int]:
+        if any(p < 1 or p > 65535 for p in v):
+            raise ValueError("invalid port")
+        return v
+
+    @field_validator("allowed_path_prefixes", "excluded_paths")
+    @classmethod
+    def _paths(cls, v: list[str]) -> list[str]:
+        for p in v:
+            if not p.startswith("/") or ".." in p or len(p) > 300:
+                raise ValueError(f"invalid path {p!r}")
+        return v
+
+    @field_validator("private_cidrs")
+    @classmethod
+    def _cidrs(cls, v: list[str]) -> list[str]:
+        return [str(ipaddress.ip_network(c, strict=False)) for c in v]
+
+
+class ScopePolicyOut(ORM):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    name: str
+    environment: str
+    asset_ids: list[Any]
+    allowed_hosts: list[Any]
+    allowed_ports: list[Any]
+    allowed_path_prefixes: list[Any]
+    excluded_paths: list[Any]
+    allowed_categories: list[Any]
+    max_requests_per_second: float
+    max_concurrency: int
+    max_requests_total: int
+    allow_private_network: bool
+    private_cidrs: list[Any]
+    valid_days: int
+    created_at: datetime
+
+
+class AuthorizationIn(BaseModel):
+    scope_policy_id: uuid.UUID
+    statement: str = Field(min_length=40, max_length=5000)
+    valid_days: int | None = Field(default=None, ge=1, le=30)
+    confirm: Literal[True]
+
+
+class AuthorizationOut(ORM):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    scope_policy_id: uuid.UUID
+    responsible_user_id: uuid.UUID
+    statement: str
+    scope_snapshot: dict[str, Any]
+    record_hash: str
+    created_at: datetime
+    valid_from: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
