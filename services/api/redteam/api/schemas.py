@@ -317,3 +317,95 @@ class AssessmentIn(BaseModel):
     objective: str = Field(default="", max_length=4000)
     categories: list[str] = Field(min_length=1)
     identity_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
+
+
+class AssessmentOut(ORM):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    authorization_id: uuid.UUID
+    name: str
+    objective: str
+    status: str
+    categories: list[Any]
+    identity_ids: list[Any]
+    retest_of_id: uuid.UUID | None
+    request_count: int
+    started_at: datetime | None
+    completed_at: datetime | None
+    status_detail: str
+    created_at: datetime
+
+
+class TaskOut(ORM):
+    id: uuid.UUID
+    agent: str
+    tool: str
+    category: str
+    mode: str
+    asset_id: uuid.UUID | None
+    target: str
+    priority: int
+    rationale: str
+    status: str
+    requires_approval: bool
+    policy_decision: dict[str, Any]
+    result_summary: dict[str, Any]
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime
+
+
+class ApprovalOut(ORM):
+    id: uuid.UUID
+    assessment_id: uuid.UUID
+    agent_task_id: uuid.UUID
+    requested_by_agent: str
+    reason: str
+    status: str
+    decided_by: uuid.UUID | None
+    decided_at: datetime | None
+    comment: str
+    created_at: datetime
+
+
+class DecisionIn(BaseModel):
+    approve: bool
+    comment: str = Field(default="", max_length=2000)
+
+
+class FindingOut(ORM):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    assessment_id: uuid.UUID
+    last_assessment_id: uuid.UUID
+    asset_id: uuid.UUID | None
+    type_key: str
+    title: str
+    category: str
+    description: str
+    endpoint: str
+    component: str
+    cwe: str
+    references: list[Any]
+    severity: str
+    cvss_vector: str
+    cvss_score: float
+    business_impact: str
+    risk_score: float
+    confidence: str
+    verification: str
+    exposure_class: str | None
+    status: str
+    testing_identity: str
+    expected_permission: str
+    observed_permission: str
+    reproduction: list[Any]
+    remediation: str
+    tool_name: str
+    tool_version: str
+    occurrences: int
+    affected_endpoints: list[str] = []
+    first_seen: datetime
+    last_seen: datetime
+    retest_result: str
+    history: list[Any]
