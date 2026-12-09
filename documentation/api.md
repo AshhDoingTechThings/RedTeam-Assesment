@@ -35,3 +35,46 @@
 | POST | `/auth/mfa/setup` | session | Returns a TOTP secret and URI. |
 | POST | `/auth/mfa/enable` | session | `{code}` |
 | GET / POST | `/orgs/{org_id}/members` | `org:read` / `org:manage` | `{email, role}` |
+
+## Projects, assets and scope
+
+| Method | Path | Permission |
+|---|---|---|
+| GET / POST | `/orgs/{org_id}/projects` | `project:read` / `project:write` |
+| GET | `/orgs/{org_id}/projects/{id}` | `project:read` |
+| GET | `/orgs/{org_id}/assets` | `asset:read` |
+| POST | `/orgs/{org_id}/projects/{id}/assets` | `asset:write`. Body `{asset_type, name, identifier, criticality, integration_id?, attributes}` |
+| PATCH | `/orgs/{org_id}/assets/{id}` | `asset:write` |
+| GET / POST | `/orgs/{org_id}/assets/{id}/verifications` | `asset:read` / `verification:write`. Body `{method: dns_txt\|http_file\|documented_authorization, document_reference?}`. Returns instructions. |
+| POST | `/orgs/{org_id}/verifications/{id}/check` | `verification:write`. To accept a documented authorization the checker also needs `authorization:create`, and must be a different person from the requester (four-eyes) unless the checker is the org owner. |
+| GET / POST | `/orgs/{org_id}/projects/{id}/scope-policies` | `project:read` / `scope:write` |
+| GET | `/orgs/{org_id}/authorizations` | `project:read` |
+| POST | `/orgs/{org_id}/projects/{id}/authorizations` | `authorization:create`. Body `{scope_policy_id, statement (≥ 40 chars), valid_days?, confirm: true}` |
+| GET | `/orgs/{org_id}/authorizations/{id}/verify` | `project:read`. Checks the signature and record hash. |
+| POST | `/orgs/{org_id}/authorizations/{id}/revoke` | `authorization:revoke`. One-way. |
+| GET / POST | `/orgs/{org_id}/projects/{id}/identities` | `project:read` / `identity:write`. Secrets are write-only and never returned. |
+| DELETE | `/orgs/{org_id}/identities/{id}` | `identity:write` |
+| GET / POST | `/orgs/{org_id}/projects/{id}/canaries` | `project:read` / `canary:write`. Markers are unique per project (409 on duplicate). |
+| GET / POST | `/orgs/{org_id}/integrations` | `org:read` / `integration:write` |
+| POST | `/orgs/{org_id}/integrations/{id}/approve` | `org:manage` (owner) |
+
+Scope policy body:
+
+```json
+{
+  "name": "Staging web",
+  "environment": "staging",
+  "asset_ids": ["…"],
+  "allowed_hosts": ["staging.example.com"],
+  "allowed_ports": [443],
+  "allowed_path_prefixes": ["/"],
+  "excluded_paths": ["/admin/delete"],
+  "allowed_categories": ["recon.discovery", "web.headers", "api.security"],
+  "max_requests_per_second": 2,
+  "max_concurrency": 2,
+  "max_requests_total": 2000,
+  "allow_private_network": false,
+  "private_cidrs": [],
+  "valid_days": 7
+}
+```
