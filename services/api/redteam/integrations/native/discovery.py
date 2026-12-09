@@ -49,3 +49,123 @@ class _LinkParser(HTMLParser):
             self.scripts.append(a["src"])
         elif tag == "link" and a.get("href") and "alternate" in a.get("rel", ""):
             self.links.append(a["href"])
+
+
+class DiscoveryEngine(ToolAdapter):
+    metadata = ToolMetadata(
+        name="rt-discovery", display_name="Reconnaissance crawler", categories=("recon.discovery",),
+        target_types=("web_application", "api"), modes=(Mode.passive,), timeout_seconds=900,
+        documentation="Bounded same-scope crawl (default 40 pages, depth 3), robots.txt, sitemap.xml, "
+                      "security.txt and OpenAPI/Swagger discovery. Every URL is scope-checked before it is "
+                      "requested; out-of-scope links are recorded but never fetched.",
+    )
+
+    def run(self, request: ToolRequest, ctx: ToolContext) -> ToolResult:
+        base = request.target.rstrip("/") + "/"
+        max_pages = int(request.params.get("max_pages", 40))
+        max_depth = int(request.params.get("max_depth", 3))
+        result = ToolResult()
+        seen: set[str] = set()
+        out_of_scope: set[str] = set()
+        queue: deque[tuple[str, int]] = deque([(base, 0)])
+        techs: dict[str, str] = {}
+        with ctx.http() as http:
+            try:
+                # Well-known metadata
+                for path in WELL_KNOWN:
+                    url = urljoin(base, path.lstrip("/"))
+                    if not ctx.guard.is_in_scope(url):
+                        continue
+                    ex = http.get(url)
+                    if ex.status == 200 and ex.body:
+                        result.surface.append(SurfaceObservation("route", urlsplit(url).path, "GET",
+                                                                 {"status": 200, "source": "well-known"}))
+                        if path == "/robots.txt":
+                            for line in ex.text.splitlines()[:200]:
+                                m = re.match(r"(?i)\s*(dis)?allow:\s*(\S+)", line)
+                                if m and m.group(2) not in ("/", "*"):
+                                    queue.append((urljoin(base, m.group(2).lstrip("/").replace("*", "")), 1))
+                        if path == "/sitemap.xml":
+                            for loc in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", ex.text)[:100]:
+                                queue.append((loc, 1))
+                # API specifications
+                for path in request.params.get("api_spec_paths", API_SPEC_PATHS):
+                    url = urljoin(base, path.lstrip("/"))
+                    if not ctx.guard.is_in_scope(url):
+                        continue
+                    ex = http.get(url, headers={"Accept": "application/json"})
+                    spec = _parse_spec(ex)
+                    if spec is not None:
+                        ops = _spec_operations(spec)
+                        result.surface.append(SurfaceObservation(
+                            "api_spec", urlsplit(url).path, "GET",
+                            {"title": str(spec.get("info", {}).get("title", ""))[:200],
+                             "version": str(spec.get("openapi") or spec.get("swagger") or ""),
+                             "operations": len(ops), "spec_url": url}))
+                        for op in ops:
+                            result.surface.append(SurfaceObservation("api_operation", op["path"], op["method"], op))
+                        result.findings.append(NormalizedFinding(
+                            type_key="api_spec_public", title="API specification publicly accessible",
+                            category="recon.discovery", asset_id=request.asset.get("id"), endpoint=url,
+                            description=f"An OpenAPI document describing {len(ops)} operations is served "
+                                        "without authentication.",
+                            verification="validated", confidence="high",
+                            evidence=[EvidenceItem("http_exchange",
+                                                   ex.to_evidence(secrets=ctx.all_secret_values(), body_limit=600))],
+                            reproduction=[f"GET {url} without credentials", "Observe HTTP 200 with an OpenAPI "
+                                                                             "document"],
+                            dedupe_key=urlsplit(url).path))
+                        break
+                # Crawl
+                pages = 0
+                while queue and pages < max_pages:
+                    url, depth = queue.popleft()
+                    url = urldefrag(url)[0]
+                    if url in seen or SKIP_EXT.search(urlsplit(url).path):
+                        continue
+                    seen.add(url)
+                    if not ctx.guard.is_in_scope(url):
+                        out_of_scope.add(url)
+                        continue
+                    try:
+                        ex = http.get(url, headers={"Accept": "text/html,application/json;q=0.9,*/*;q=0.5"})
+                    except ScopeViolation as exc:
+                        result.notes.append(f"blocked {url}: {exc.reason}")
+                        continue
+                    pages += 1
+                    for h in TECH_HEADERS:
+                        v = ex.header(h)
+                        if v:
+                            techs[h] = v[:120]
+                    result.surface.append(SurfaceObservation(
+                        "route", urlsplit(url).path or "/", "GET",
+                        {"status": ex.status, "content_type": (ex.header("content-type") or "")[:80],
+                         "depth": depth}))
+                    ctype = ex.header("content-type") or ""
+                    if "html" not in ctype or depth >= max_depth:
+                        continue
+                    parser = _LinkParser()
+                    try:
+                        parser.feed(ex.text[:500_000])
+                    except Exception:  # noqa: S112 - malformed target HTML is untrusted input; skip the page
+                        continue
+                    if parser.generator:
+                        techs["generator"] = parser.generator
+                    for form in parser.forms[:20]:
+                        action = urljoin(ex.final_url, form["action"] or ex.final_url)
+                        result.surface.append(SurfaceObservation("form", urlsplit(action).path, form["method"],
+                                                                 {"page": urlsplit(url).path}))
+                    for link in parser.links[:300]:
+                        nxt = urldefrag(urljoin(ex.final_url, link))[0]
+                        if urlsplit(nxt).scheme in ("http", "https") and nxt not in seen:
+                            queue.append((nxt, depth + 1))
+            except (AssessmentCancelled, BudgetExhausted, TargetRateLimited) as exc:
+                result.status = "partial"
+                result.notes.append(f"stopped early: {exc}")
+            result.stats = {"requests": http.request_count, "pages_crawled": len(seen),
+                            "out_of_scope_links": len(out_of_scope)}
+        for k, v in techs.items():
+            result.surface.append(SurfaceObservation("technology", f"{k}: {v}", "", {"source": k, "value": v}))
+        if out_of_scope:
+            result.notes.append(f"{len(out_of_scope)} out-of-scope links were recorded but not requested")
+        return result
