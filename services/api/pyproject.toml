@@ -1,0 +1,79 @@
+[project]
+name = "redteam-ai"
+version = "0.1.0"
+description = "RED TEAM AI - control plane, orchestrator and scanner execution plane"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "fastapi",
+  "uvicorn",
+  "pydantic",
+  "pydantic-settings",
+  "email-validator",
+  "sqlalchemy",
+  "alembic",
+  "psycopg[binary]",
+  "argon2-cffi",
+  "cryptography",
+  "httpx",
+  "dnspython",
+  "pyotp",
+  "celery",
+  "redis",
+  "jinja2",
+  "reportlab",
+  "langgraph",
+  "anthropic",
+  "minio",
+  "prometheus-client",
+  "opentelemetry-sdk",
+]
+
+[project.optional-dependencies]
+cloud = ["boto3"]
+browser = ["playwright"]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["redteam"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "S", "UP", "SIM", "RUF", "C4", "PL"]
+ignore = [
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004",  # complexity heuristics; adapters are intentionally explicit
+    "S101",      # assert is used in tests
+    "S311",      # random is never used for security material (secrets module is)
+    "PLC0415",   # deliberate lazy imports keep optional integrations (boto3, playwright) optional
+    "PLR0917",   # positional-argument count heuristic
+    "PLW0603",   # lazily initialised process singletons (engine, settings)
+    "UP042",     # str+Enum is kept deliberately: StrEnum changes str() output used in persisted values
+    "RUF012",    # class-level constants
+    "PLW2901", "SIM113",  # loop-variable rebinding and conditional counters are intentional
+    "E501",      # long lines are reviewed manually; line-length guides the formatter
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header", "fastapi.Cookie", "fastapi.Body",
+                          "fastapi.File", "fastapi.Form", "fastapi.Path", "fastapi.Security",
+                          "redteam.api.deps.require"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S104", "S105", "S106", "S107", "S108", "S608", "PLR0124"]
+"redteam/lab/**" = ["S105", "S104"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]
