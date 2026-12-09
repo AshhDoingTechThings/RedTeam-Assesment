@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orchestrator, namespace: redteam, labels: {app: redteam, component: orchestrator, plane: control}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {component: orchestrator}}
+  template:
+    metadata: {labels: {app: redteam, component: orchestrator, plane: control}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: orchestrator
+          image: redteam-ai/api:0.1.0
+          command: ["celery", "-A", "redteam.workers.tasks", "worker", "-Q", "orchestrator", "--concurrency", "4",
+                    "--without-gossip", "--without-mingle"]
+          envFrom: [{configMapRef: {name: redteam-config}}, {secretRef: {name: redteam-control}}]
+          securityContext: &sc {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: "2", memory: 1Gi}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 256Mi}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: scheduler, namespace: redteam, labels: {app: redteam, component: scheduler, plane: control}}
+spec:
+  replicas: 1   # exactly one beat scheduler
+  strategy: {type: Recreate}
+  selector: {matchLabels: {component: scheduler}}
+  template:
+    metadata: {labels: {app: redteam, component: scheduler, plane: control}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: beat
+          image: redteam-ai/api:0.1.0
+          command: ["celery", "-A", "redteam.workers.tasks", "beat", "--schedule", "/tmp/celerybeat-schedule"]
+          envFrom: [{configMapRef: {name: redteam-config}}, {secretRef: {name: redteam-control}}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 64Mi}}]
+---
+# Scanner execution plane: separate secret (no DB / master key), no service account token, no hostPath, no Docker
+# socket, read-only root filesystem, egress restricted by NetworkPolicy (networkpolicies.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: scanner, namespace: redteam, labels: {app: redteam, component: scanner, plane: scanner}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {component: scanner}}
+  template:
+    metadata: {labels: {app: redteam, component: scanner, plane: scanner}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10002, fsGroup: 10002, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: scanner
+          image: redteam-ai/scanner:0.1.0
+          env:
+            - {name: RT_ENVIRONMENT, value: production}
+            - {name: RT_EXECUTION_MODE, value: celery}
+          envFrom: [{secretRef: {name: redteam-scanner}}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 2Gi}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: work, mountPath: /work}
+      volumes:
+        - {name: tmp, emptyDir: {sizeLimit: 1Gi}}
+        - {name: work, emptyDir: {sizeLimit: 1Gi}}

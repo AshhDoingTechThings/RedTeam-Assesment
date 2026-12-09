@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: redteam, labels: {app: redteam, component: web, plane: edge}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {component: web}}
+  template:
+    metadata: {labels: {app: redteam, component: web, plane: edge}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10003, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: web
+          image: redteam-ai/web:0.1.0
+          ports: [{containerPort: 3000, name: http}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 512Mi}}
+          volumeMounts: [{name: cache, mountPath: /app/.next/cache}]
+      volumes: [{name: cache, emptyDir: {sizeLimit: 256Mi}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: redteam}
+spec:
+  selector: {component: web}
+  ports: [{port: 3000, targetPort: http, name: http}]

@@ -1,0 +1,206 @@
+# RED TEAM AI - local / single-host deployment.
+#
+#   cp .env.example .env   # fill in every key (see documentation/deployment.md)
+#   docker compose up -d --build
+#   docker compose run --rm migrate
+#   open http://localhost:3000
+#
+# Network layout (control plane and scanner plane are separated):
+#   edge      - published ports: web (3000) and api (8000)
+#   control   - internal only: postgres, redis, minio, api, orchestrator, scheduler
+#   scanbus   - internal only: redis <-> scanner workers (signed job envelopes only)
+#   egress    - scanner workers' outbound network to authorized targets
+# Scanner workers are NOT attached to `control`: they cannot reach PostgreSQL or object storage and receive no
+# database credentials. No container mounts the Docker socket.
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=256m,mode=1777"]
+  restart: unless-stopped
+
+x-control-env: &control-env
+  RT_ENVIRONMENT: ${RT_ENVIRONMENT:-production}
+  RT_DATABASE_URL: postgresql+psycopg://redteam:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/redteam
+  RT_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
+  RT_MASTER_KEY: ${RT_MASTER_KEY:?set RT_MASTER_KEY}
+  RT_SIGNING_KEY: ${RT_SIGNING_KEY:?set RT_SIGNING_KEY}
+  RT_SCANNER_KEY: ${RT_SCANNER_KEY:?set RT_SCANNER_KEY}
+  RT_EXECUTION_MODE: celery
+  RT_STORAGE_BACKEND: s3
+  RT_S3_ENDPOINT: minio:9000
+  RT_S3_BUCKET: ${RT_S3_BUCKET:-redteam-evidence}
+  RT_S3_ACCESS_KEY: ${RT_S3_ACCESS_KEY:?set RT_S3_ACCESS_KEY}
+  RT_S3_SECRET_KEY: ${RT_S3_SECRET_KEY:?set RT_S3_SECRET_KEY}
+  RT_COOKIE_SECURE: ${RT_COOKIE_SECURE:-true}
+  RT_WEB_ORIGIN: ${RT_WEB_ORIGIN:-http://localhost:3000}
+  RT_LLM_PROVIDER: ${RT_LLM_PROVIDER:-none}
+  RT_LLM_MODEL: ${RT_LLM_MODEL:-claude-opus-5-5}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  RT_OTEL_EXPORTER_ENDPOINT: ${RT_OTEL_EXPORTER_ENDPOINT:-}
+  RT_METRICS_TOKEN: ${RT_METRICS_TOKEN:-}
+  # The web portal proxies the API; trust its X-Forwarded-For (docker bridge ranges). Adjust to your proxy/ingress.
+  RT_TRUSTED_PROXY_CIDRS: ${RT_TRUSTED_PROXY_CIDRS:-["172.16.0.0/12"]}
+
+services:
+  postgres:
+    image: postgres:17.5-bookworm
+    environment:
+      POSTGRES_DB: redteam
+      POSTGRES_USER: redteam
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    networks: [control]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U redteam -d redteam"]
+      interval: 10s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.5-bookworm
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD}", "--appendonly", "yes",
+              "--rename-command", "FLUSHALL", "", "--rename-command", "CONFIG", ""]
+    volumes: ["redisdata:/data"]
+    networks: [control, scanbus]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" --no-auth-warning ping | grep PONG"]
+      interval: 10s
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2025-06-13T11-33-47Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${RT_S3_ACCESS_KEY:?set RT_S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${RT_S3_SECRET_KEY:?set RT_S3_SECRET_KEY}
+    volumes: ["miniodata:/data"]
+    networks: [control]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  migrate:
+    build: {context: ., dockerfile: infrastructure/docker/api.Dockerfile}
+    image: redteam-ai/api:0.1.0
+    command: ["python", "-m", "redteam.cli", "migrate"]
+    environment: *control-env
+    networks: [control]
+    depends_on: {postgres: {condition: service_healthy}}
+    profiles: [tools]
+
+  api:
+    <<: *hardening
+    build: {context: ., dockerfile: infrastructure/docker/api.Dockerfile}
+    image: redteam-ai/api:0.1.0
+    environment: *control-env
+    networks: [control, edge]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_healthy}
+
+  orchestrator:
+    <<: *hardening
+    image: redteam-ai/api:0.1.0
+    command: ["celery", "-A", "redteam.workers.tasks", "worker", "-Q", "orchestrator", "--concurrency", "4",
+              "--loglevel", "INFO", "--without-gossip", "--without-mingle"]
+    environment: *control-env
+    networks: [control, edge]   # edge only for outbound calls to the optional LLM provider
+    depends_on: [api]
+
+  scheduler:
+    <<: *hardening
+    image: redteam-ai/api:0.1.0
+    command: ["celery", "-A", "redteam.workers.tasks", "beat", "--loglevel", "INFO",
+              "--schedule", "/tmp/celerybeat-schedule"]
+    environment: *control-env
+    networks: [control]
+    depends_on: [api]
+
+  scanner:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: infrastructure/docker/scanner.Dockerfile
+      args: {WITH_BROWSER: "${SCANNER_WITH_BROWSER:-false}"}
+    image: redteam-ai/scanner:0.1.0
+    # Only what the scanner plane needs: the broker, the envelope signing key (verify) and the scanner key (unseal
+    # credentials for the duration of one job). No database URL, no master key, no object-store credentials.
+    environment:
+      RT_ENVIRONMENT: ${RT_ENVIRONMENT:-production}
+      RT_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      RT_SIGNING_KEY: ${RT_SIGNING_KEY}
+      RT_SCANNER_KEY: ${RT_SCANNER_KEY}
+      RT_EXECUTION_MODE: celery
+      RT_ZAP_API_URL: ${RT_ZAP_API_URL:-}
+      RT_ZAP_API_KEY: ${ZAP_API_KEY:-}
+    tmpfs: ["/tmp:size=1g,mode=1777", "/work:size=1g,uid=10002,gid=10002"]
+    volumes:
+      - ${RT_REPOSITORIES_DIR:-./var/repositories}:/repos:ro   # owner-authorized source repositories, read-only
+    networks: [scanbus, egress]
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2
+    depends_on: [redis]
+
+  zap:
+    image: zaproxy/zap-stable:2.16.1
+    command: ["zap.sh", "-daemon", "-host", "0.0.0.0", "-port", "8090", "-config", "api.key=${ZAP_API_KEY:-}",
+              "-config", "api.addrs.addr.name=.*", "-config", "api.addrs.addr.regex=true"]
+    networks: [scanbus, egress]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    profiles: [zap]
+
+  web:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: infrastructure/docker/web.Dockerfile
+      args: {API_INTERNAL_URL: "http://api:8000"}
+    image: redteam-ai/web:0.1.0
+    networks: [edge]
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [api]
+
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    volumes: ["./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "promdata:/prometheus"]
+    environment:
+      RT_METRICS_TOKEN: ${RT_METRICS_TOKEN:?set RT_METRICS_TOKEN}
+    entrypoint: ["/bin/sh", "-c", "printf %s \"$$RT_METRICS_TOKEN\" > /prometheus/metrics-token && exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus"]
+    networks: [control]
+    ports: ["127.0.0.1:9090:9090"]
+    profiles: [observability]
+
+  grafana:
+    image: grafana/grafana:12.0.2
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes: ["./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro", "grafanadata:/var/lib/grafana"]
+    networks: [control]
+    ports: ["127.0.0.1:3001:3000"]
+    profiles: [observability]
+
+networks:
+  edge: {}
+  control: {internal: true}
+  scanbus: {internal: true}
+  egress: {}
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+  miniodata: {}
+  promdata: {}
+  grafanadata: {}
