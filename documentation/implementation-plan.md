@@ -50,3 +50,29 @@ Architecture, threat model, database design, API reference, integration guide, a
 ## Stage 5: reporting: **complete, verified**
 - 20-section report in PDF (ReportLab), HTML (autoescaped Jinja2, strict CSP on download) and JSON. Each has a SHA-256 and downloads are audited.
 - Coverage separates *tested with findings*, *tested and passed*, and *not tested* with the reason. Out-of-scope domains are labelled untested.
+
+## Stage 6: enterprise readiness: **partially complete**
+Done:
+- Docker Compose with network separation, a hardening anchor, and pinned images.
+- Dockerfiles with checksum-verified tool downloads and non-root users.
+- Kubernetes manifests: restricted PSS, default-deny NetworkPolicies, scanner egress excluding internal ranges.
+- Prometheus metrics, OpenTelemetry hook, Grafana datasource.
+- Continuous monitoring schedules.
+- `.env.example`; the CLI (`migrate`, `tools`, `verify-audit`, `api`).
+
+## Remaining work
+
+Ordered by priority.
+
+1. **Build and run the containers.** The images, compose stack and k8s manifests have never been built or deployed. Version pins (base images, MinIO tag, tool versions) need confirming on first build. Add CI that builds the images and runs the test suite inside them.
+2. **Run the external tools live.** Run Semgrep, Trivy, Gitleaks, Nuclei and ZAP against the lab target and sample repositories in the scanner image. Then refresh the parser fixtures from real output.
+3. **Asymmetric job envelopes.** Replace the shared-HMAC `RT_SIGNING_KEY` on scanners with Ed25519: the orchestrator holds the private key, scanners hold only the public key.
+4. **Shared rate limiter.** Move the API sliding-window limiter to Redis so limits hold across replicas.
+5. **Key rotation.** Add a re-encryption job for `RT_MASTER_KEY` and a key-versioned envelope format.
+6. **Backup and DR runbook.** Define RPO/RTO, rehearse restores, and add evidence/database consistency checks after restore.
+7. **Live LLM evaluation.** Run the Claude-backed planner against the injection suite with real credentials. Add an eval set covering plan quality and summary faithfulness.
+8. **`apps/admin`**: a separate platform-operator console (tenant management, global tool health, abuse review). It does not exist yet; tenant administration currently lives in the main portal.
+9. **SSO and SCIM** (OIDC/SAML) for enterprise identity, and API tokens for CI integrations.
+10. **Evidence retention**: automatic purge policies per organization, and legal hold.
+11. **More engines**: GraphQL introspection and authorization checks, OAuth/OIDC flow checks, GCP and Azure configuration audits, and cloud-native coverage in the attack graph.
+12. **Frontend tests**: component and end-to-end tests, Playwright under CI. Screenshots were checked by hand in this pass.
