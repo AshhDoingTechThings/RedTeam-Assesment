@@ -124,3 +124,59 @@ def audit_logs(action: str | None = None, before: int | None = None, ctx: OrgCon
     return [{"id": r.id, "seq": r.seq, "at": r.created_at.isoformat(), "actor_type": r.actor_type,
              "actor": r.actor_id, "action": r.action, "resource_type": r.resource_type,
              "resource_id": r.resource_id, "ip": r.ip, "details": r.details, "hash": r.hash} for r in rows]
+
+
+@router.get("/orgs/{org_id}/audit-logs/verify")
+def audit_verify(ctx: OrgContext = Depends(require("audit:read")), db: Session = Depends(get_db)) -> dict:
+    return verify_chain(db, ctx.org_id)
+
+
+@router.get("/orgs/{org_id}/notifications")
+def notifications(ctx: OrgContext = Depends(require("org:read")), db: Session = Depends(get_db)) -> list[dict]:
+    rows = db.execute(select(Notification).where(Notification.org_id == ctx.org_id)
+                      .order_by(Notification.created_at.desc()).limit(50)).scalars().all()
+    return [{"id": str(n.id), "kind": n.kind, "title": n.title, "body": n.body, "link": n.link,
+             "read": n.read_at is not None, "created_at": n.created_at.isoformat()} for n in rows]
+
+
+@router.post("/orgs/{org_id}/notifications/read-all", status_code=204)
+def read_all(ctx: OrgContext = Depends(require("org:read")), db: Session = Depends(get_db)) -> None:
+    for n in db.execute(select(Notification).where(Notification.org_id == ctx.org_id,
+                                                   Notification.read_at.is_(None))).scalars():
+        n.read_at = utcnow()
+
+
+@router.get("/orgs/{org_id}/monitoring", response_model=list[MonitoringOut])
+def list_monitoring(ctx: OrgContext = Depends(require("assessment:read")), db: Session = Depends(get_db)):
+    return db.execute(select(MonitoringSchedule).where(MonitoringSchedule.org_id == ctx.org_id)).scalars().all()
+
+
+@router.post("/orgs/{org_id}/projects/{project_id}/monitoring", response_model=MonitoringOut, status_code=201)
+def create_monitoring(project_id: uuid.UUID, body: MonitoringIn, request: Request,
+                      ctx: OrgContext = Depends(require("monitoring:write")), db: Session = Depends(get_db)):
+    auth = get_or_404(db, Authorization, body.authorization_id, ctx.org_id)
+    if auth.project_id != project_id:
+        raise HTTPException(422, "authorization belongs to another project")
+    bad = [c for c in body.categories if c not in auth.scope_snapshot.get("allowed_categories", [])]
+    if bad or any(CATEGORIES[c].mode.value == "intrusive" for c in body.categories if c in CATEGORIES):
+        raise HTTPException(422, "monitoring may only use authorized, non-intrusive categories")
+    s = MonitoringSchedule(org_id=ctx.org_id, project_id=project_id, authorization_id=auth.id, name=body.name,
+                           categories=body.categories, identity_ids=[str(i) for i in body.identity_ids],
+                           interval_hours=body.interval_hours, next_run_at=utcnow(), created_by=ctx.user_id)
+    db.add(s)
+    db.flush()
+    audit(db, org_id=ctx.org_id, actor_type="user", actor_id=ctx.user_id, action="monitoring.created",
+          resource_type="monitoring_schedule", resource_id=s.id, ip=client_ip(request),
+          details={"interval_hours": body.interval_hours})
+    return s
+
+
+@router.post("/orgs/{org_id}/monitoring/{schedule_id}/toggle", response_model=MonitoringOut)
+def toggle_monitoring(schedule_id: uuid.UUID, request: Request, ctx: OrgContext = Depends(require("monitoring:write")),
+                      db: Session = Depends(get_db)):
+    s = get_or_404(db, MonitoringSchedule, schedule_id, ctx.org_id)
+    s.enabled = not s.enabled
+    audit(db, org_id=ctx.org_id, actor_type="user", actor_id=ctx.user_id, action="monitoring.toggled",
+          resource_type="monitoring_schedule", resource_id=s.id, ip=client_ip(request), details={"enabled": s.enabled})
+    return s
+
