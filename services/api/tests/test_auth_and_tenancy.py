@@ -94,3 +94,59 @@ def test_mfa_enrolment_login_and_session_rotation(api, app) -> None:
     stale = Api(app)
     stale.c.cookies.set("rt_session", pre_mfa_token)
     assert stale.get("/api/v1/auth/me").status_code == 401
+
+
+def _member(api: Api, app, email: str, role: str) -> Api:
+    m = Api(app)
+    m.register(email, org=f"{email} personal org")
+    r = api.post(f"/api/v1/orgs/{api.org_id}/members", {"email": email, "role": role})
+    assert r.status_code == 201, r.text
+    m.org_id = api.org_id
+    return m
+
+
+def test_viewer_is_read_only_and_cannot_read_evidence_or_audit(api, app) -> None:
+    api.register("owner@acme-security.com")
+    pid = api.post("/api/v1/orgs/{org}/projects", {"name": "Web"}).json()["id"]
+    viewer = _member(api, app, "viewer@acme-security.com", "viewer")
+    assert viewer.get("/api/v1/orgs/{org}/projects").status_code == 200
+    assert viewer.get("/api/v1/orgs/{org}/findings").status_code == 200
+    assert viewer.post("/api/v1/orgs/{org}/projects", {"name": "nope"}).status_code == 403
+    assert viewer.post(f"/api/v1/orgs/{{org}}/projects/{pid}/assets", {
+        "asset_type": "web_application", "name": "x", "identifier": "https://app.acme-security.com"}
+    ).status_code == 403
+    assert viewer.get("/api/v1/orgs/{org}/evidence").status_code == 403
+    assert viewer.get("/api/v1/orgs/{org}/audit-logs").status_code == 403
+    assert viewer.post("/api/v1/orgs/{org}/members", {"email": "viewer@acme-security.com", "role": "owner"}
+                       ).status_code == 403  # no self-promotion
+
+
+def test_analyst_cannot_authorize_scope_or_approve(api, app) -> None:
+    api.register("owner@acme-security.com")
+    pid = api.post("/api/v1/orgs/{org}/projects", {"name": "Web"}).json()["id"]
+    analyst = _member(api, app, "analyst@acme-security.com", "analyst")
+    assert analyst.post("/api/v1/orgs/{org}/projects", {"name": "ok"}).status_code == 201
+    assert analyst.post(f"/api/v1/orgs/{{org}}/projects/{pid}/scope-policies", {
+        "name": "s", "asset_ids": [], "allowed_categories": ["web.headers"]}).status_code == 403
+    assert analyst.post(f"/api/v1/orgs/{{org}}/projects/{pid}/identities", {
+        "name": "x", "auth_type": "bearer", "secret": "s3cret"}).status_code == 403
+    assert analyst.post("/api/v1/orgs/{org}/integrations", {
+        "kind": "private_network", "name": "n", "config": {"cidrs": ["10.0.0.0/8"]}}).status_code == 403
+
+
+def test_cross_tenant_access_returns_404_everywhere(api, app) -> None:
+    api.register("owner@acme-security.com")
+    pid = api.post("/api/v1/orgs/{org}/projects", {"name": "Secret project"}).json()["id"]
+    org_a = api.org_id
+    intruder = Api(app)
+    intruder.register("intruder@other-corp.com", org="Other Corp")
+    # Direct access to the other organization: indistinguishable from a non-existent one.
+    for path in ("projects", "findings", "evidence", "assessments", "audit-logs", "members"):
+        r = intruder.get(f"/api/v1/orgs/{org_a}/{path}")
+        assert r.status_code == 404, (path, r.status_code)
+    assert intruder.get(f"/api/v1/orgs/{uuid.uuid4()}/projects").json() == r.json()
+    # Object id of tenant A through tenant B's own organization path.
+    assert intruder.get(f"/api/v1/orgs/{{org}}/projects/{pid}").status_code == 404
+    assert intruder.post(f"/api/v1/orgs/{{org}}/projects/{pid}/assets", {
+        "asset_type": "web_application", "name": "x", "identifier": "https://x.other-corp.com"}).status_code == 404
+    assert pid not in intruder.get("/api/v1/orgs/{org}/projects").text
