@@ -634,3 +634,14 @@ class Orchestrator:
             except SecretUnavailable:
                 continue
         return values
+
+
+def vet_model_text(text: str, secrets: list[str]) -> str:
+    """Return a reason to reject model output, or '' when it may be shown to people."""
+    for secret in secrets:
+        for part in {secret, *secret.split(":")}:  # basic credentials are stored as user:password
+            if len(part) >= 6 and part in text:
+                return "model output contained a stored credential value"
+    if redact_text(text) != text:
+        return "model output contained credential-like material"
+    return ""
