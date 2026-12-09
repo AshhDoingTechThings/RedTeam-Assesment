@@ -60,3 +60,46 @@ def client_ip(request: Request) -> str:
         if not _trusted(hop, nets):
             return hop[:64]
     return peer
+
+
+@dataclass
+class Principal:
+    user: User
+    session: UserSession
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def current_session(request: Request, db: Session = Depends(get_db), *, require_mfa: bool = True) -> Principal:
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "authentication required")
+    sess = db.execute(select(UserSession).where(UserSession.token_hash == hash_token(token))).scalar_one_or_none()
+    now = utcnow()
+    settings = get_settings()
+    if (sess is None or sess.revoked_at is not None or _aware(sess.expires_at) <= now
+            or _aware(sess.last_seen_at) + timedelta(minutes=settings.session_idle_minutes) <= now):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session expired")
+    user = db.get(User, sess.user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "account disabled")
+    if require_mfa and user.mfa_enabled and not sess.mfa_verified:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "mfa required")
+    if request.method not in SAFE_METHODS:
+        header = request.headers.get(CSRF_HEADER, "")
+        cookie = request.cookies.get(CSRF_COOKIE, "")
+        if not header or header != cookie or hash_token(header) != sess.csrf_hash:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "CSRF token missing or invalid")
+    if (now - _aware(sess.last_seen_at)).total_seconds() > 60:
+        sess.last_seen_at = now
+    return Principal(user=user, session=sess)
+
+
+def principal(request: Request, db: Session = Depends(get_db)) -> Principal:
+    return current_session(request, db)
+
+
+def principal_pre_mfa(request: Request, db: Session = Depends(get_db)) -> Principal:
+    return current_session(request, db, require_mfa=False)
