@@ -159,3 +159,40 @@ const STATUS: Record<string, Tone> = {
 export function StatusBadge({ status, label }: { status: string; label?: string }) {
   return <Badge tone={STATUS[status] ?? "neutral"}>{label ?? status.replaceAll("_", " ")}</Badge>;
 }
+
+export function Spinner({ label }: { label?: string }) {
+  return (
+    <div className="flex items-center gap-2 py-6 text-ink-3">
+      <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> {label ?? "Loading…"}
+    </div>
+  );
+}
+export function ErrorBox({ message }: { message?: string | null }) {
+  if (!message) return null;
+  return (
+    <div role="alert" className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12.5px] text-red-200">
+      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden /> <span>{message}</span>
+    </div>
+  );
+}
+export function Notice({ children, tone = "blue" }: { children: React.ReactNode; tone?: "blue" | "amber" | "green" }) {
+  const cls = {
+    blue: "border-blue-500/30 bg-blue-500/10 text-blue-100",
+    amber: "border-amber-500/30 bg-amber-500/10 text-amber-100",
+    green: "border-emerald-500/30 bg-emerald-500/10 text-emerald-100",
+  }[tone];
+  const Icon = tone === "green" ? CheckCircle2 : AlertTriangle;
+  return (
+    <div className={cn("flex items-start gap-2 rounded-md border px-3 py-2 text-[12.5px]", cls)}>
+      <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden /> <div>{children}</div>
+    </div>
+  );
+}
+export function Empty({ title, children }: { title: string; children?: React.ReactNode }) {
+  return (
+    <div className="rounded-md border border-dashed border-line-strong px-4 py-8 text-center">
+      <p className="text-[12.5px] font-medium text-ink-2">{title}</p>
+      {children && <div className="mt-1 text-[12px] text-ink-3">{children}</div>}
+    </div>
+  );
+}
