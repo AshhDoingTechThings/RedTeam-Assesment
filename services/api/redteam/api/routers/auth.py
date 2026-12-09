@@ -138,3 +138,70 @@ def mfa_verify(body: MfaCodeIn, request: Request, response: Response, p: Princip
     _set_session(db, response, p.user, request, mfa_verified=True)
     db.flush()
     return _me(db, p.user)
+
+
+@router.post("/logout", status_code=204)
+def logout(response: Response, p: Principal = Depends(principal_pre_mfa)) -> Response:
+    p.session.revoked_at = utcnow()
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(CSRF_COOKIE, path="/")
+    response.status_code = 204
+    return response
+
+
+@router.get("/me", response_model=MeOut)
+def me(p: Principal = Depends(principal), db: Session = Depends(get_db)) -> MeOut:
+    return _me(db, p.user)
+
+
+@router.post("/mfa/setup")
+def mfa_setup(p: Principal = Depends(principal), db: Session = Depends(get_db)) -> dict[str, str]:
+    if p.user.mfa_enabled:
+        raise HTTPException(400, "MFA already enabled")
+    secret = new_totp_secret()
+    p.user.mfa_secret_enc = encrypt(secret.encode(), purpose=MFA_PURPOSE, aad=str(p.user.id).encode())
+    return {"secret": secret, "otpauth_uri": totp_uri(secret, p.user.email, get_settings().app_name)}
+
+
+@router.post("/mfa/enable", response_model=UserOut)
+def mfa_enable(body: MfaCodeIn, request: Request, p: Principal = Depends(principal),
+               db: Session = Depends(get_db)) -> UserOut:
+    if not p.user.mfa_secret_enc:
+        raise HTTPException(400, "call /mfa/setup first")
+    secret = decrypt(p.user.mfa_secret_enc, purpose=MFA_PURPOSE, aad=str(p.user.id).encode()).decode()
+    if not verify_totp(secret, body.code):
+        raise HTTPException(401, "invalid code")
+    p.user.mfa_enabled = True
+    p.session.mfa_verified = True
+    audit(db, org_id=None, actor_type="user", actor_id=p.user.id, action="auth.mfa_enabled", ip=client_ip(request))
+    return UserOut.model_validate(p.user)
+
+
+# ---------------------------------------------------------------- organizations
+@orgs_router.get("/{org_id}/members")
+def members(ctx: OrgContext = Depends(require("org:read")), db: Session = Depends(get_db)) -> list[dict]:
+    rows = db.execute(select(Membership).where(Membership.org_id == ctx.org_id)).scalars().all()
+    out = []
+    for m in rows:
+        u = db.get(User, m.user_id)
+        out.append({"user_id": str(u.id), "email": u.email, "full_name": u.full_name, "role": m.role.name,
+                    "mfa_enabled": u.mfa_enabled})
+    return out
+
+
+@orgs_router.post("/{org_id}/members", status_code=201)
+def add_member(body: MemberIn, request: Request, ctx: OrgContext = Depends(require("org:manage")),
+               db: Session = Depends(get_db)) -> dict:
+    user = db.execute(select(User).where(func.lower(User.email) == body.email.lower())).scalar_one_or_none()
+    if user is None:
+        raise HTTPException(404, "user must register before being added")
+    m = db.execute(select(Membership).where(Membership.org_id == ctx.org_id, Membership.user_id == user.id)
+                   ).scalar_one_or_none()
+    role = get_role(db, body.role)
+    if m is None:
+        db.add(Membership(org_id=ctx.org_id, user_id=user.id, role_id=role.id))
+    else:
+        m.role_id = role.id
+    audit(db, org_id=ctx.org_id, actor_type="user", actor_id=ctx.user_id, action="member.role_set",
+          resource_type="user", resource_id=user.id, ip=client_ip(request), details={"role": body.role})
+    return {"user_id": str(user.id), "role": body.role}
