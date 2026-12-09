@@ -66,3 +66,50 @@ def snap(**kw) -> ScopeSnapshot:
                 "valid_from": (now - timedelta(hours=1)).isoformat(), "expires_at": (now + timedelta(hours=1)).isoformat()}
     base.update(kw)
     return ScopeSnapshot(**base)
+
+
+def test_scope_host_and_wildcard() -> None:
+    g = ScopeGuard(snap())
+    g.check_url("https://app.example.com/x", resolve=False)
+    g.check_url("https://v1.api.example.com/", resolve=False)
+    for bad in ("https://evil.com/", "https://app.example.com.evil.com/", "https://api.example.com/",
+                "https://xapp.example.com/"):
+        with pytest.raises(ScopeViolation):
+            g.check_url(bad, resolve=False)
+
+
+def test_scope_scheme_port_credentials_paths() -> None:
+    g = ScopeGuard(snap(allowed_path_prefixes=("/api",)))
+    g.check_url("https://app.example.com/api/users", resolve=False)
+    for bad in ("ftp://app.example.com/api", "https://app.example.com:8443/api", "https://u:p@app.example.com/api",
+                "https://app.example.com/apiary", "https://app.example.com/api/../admin",
+                "file:///etc/passwd", "gopher://app.example.com/"):
+        with pytest.raises(ScopeViolation):
+            g.check_url(bad, resolve=False)
+
+
+def test_scope_exclusions() -> None:
+    g = ScopeGuard(snap())
+    with pytest.raises(ScopeViolation):
+        g.check_url("https://app.example.com/admin/users", resolve=False)
+    with pytest.raises(ScopeViolation):
+        g.check_url("https://app.example.com/logout-all", resolve=False)
+    g.check_url("https://app.example.com/administrator-guide", resolve=False)
+
+
+def test_scope_time_window_revocation_category() -> None:
+    now = datetime.now(UTC)
+    with pytest.raises(ScopeViolation):
+        ScopeGuard(snap(expires_at=(now - timedelta(seconds=1)).isoformat())).check_active()
+    with pytest.raises(ScopeViolation):
+        ScopeGuard(snap(), revoked=True).check_active()
+    with pytest.raises(ScopeViolation):
+        ScopeGuard(snap()).check_category("web.dast_active")
+
+
+def test_scope_dns_check_blocks_private_resolution() -> None:
+    g = ScopeGuard(snap(allowed_hosts=("127.0.0.1",)))
+    with pytest.raises(ScopeViolation):
+        g.check_url("http://127.0.0.1/")
+    g2 = ScopeGuard(snap(allowed_hosts=("127.0.0.1",), allow_private_network=True, private_cidrs=("127.0.0.1/32",)))
+    assert g2.check_url("http://127.0.0.1/").pinned == "127.0.0.1"
