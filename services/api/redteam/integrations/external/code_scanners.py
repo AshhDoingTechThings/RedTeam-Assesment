@@ -174,3 +174,29 @@ def parse_gitleaks(raw: bytes, root: str, asset_id: str | None) -> list[Normaliz
             reproduction=["gitleaks detect --source . --redact", f"Inspect {path}:{line}"],
             dedupe_key=f"{leak.get('RuleID')}:{path}:{line}"))
     return out
+
+
+class GitleaksAdapter(CliAdapter):
+    binary = "gitleaks"
+    version_args = ("version",)
+    metadata = ToolMetadata(
+        name="gitleaks", display_name="Gitleaks", categories=("code.secrets",), target_types=("repository",),
+        modes=(Mode.passive,), timeout_seconds=900, builtin=False, output_format="json",
+        documentation="Runs `gitleaks detect --redact --report-format json`. Secret values are dropped by the "
+                      "normalizer before anything is stored.",
+        install_hint="brew install gitleaks / https://github.com/gitleaks/gitleaks/releases (pinned in "
+                     "scanner.Dockerfile).",
+    )
+
+    def scan(self, request: ToolRequest, ctx: ToolContext) -> ToolResult:
+        with RepositoryStage(request, ctx) as path:
+            argv = [self.binary, "detect", "--source", path, "--report-format", "json", "--report-path",
+                    "/dev/stdout", "--redact", "--no-banner", "--exit-code", "0", "--log-level", "error"]
+            if not os.path.isdir(os.path.join(path, ".git")):
+                argv.append("--no-git")
+            res = self.execute(argv, request, ctx)
+            if res.exit_code != 0:
+                return ToolResult(status="failed", error=res.stderr.decode(errors="replace")[:500])
+            findings = parse_gitleaks(res.stdout, path, request.asset.get("id"))
+        # raw output is not retained: even redacted reports contain match context
+        return ToolResult(findings=findings, stats={"results": len(findings)})
