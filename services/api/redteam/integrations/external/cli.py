@@ -64,3 +64,44 @@ class CliAdapter(ToolAdapter, abc.ABC):
 
     @abc.abstractmethod
     def scan(self, request: ToolRequest, ctx: ToolContext) -> ToolResult: ...
+
+
+class RepositoryStage:
+    """Resolve a repository asset to a local directory: a path under RT_REPOSITORY_ROOT, or a shallow HTTPS
+    clone whose host must be in the authorized scope."""
+
+    def __init__(self, request: ToolRequest, ctx: ToolContext):
+        self.request, self.ctx = request, ctx
+        self.tmp: str | None = None
+
+    def __enter__(self) -> str:
+        ident = self.request.asset.get("identifier", "")
+        if ident.startswith("https://"):
+            host = urlsplit(ident).hostname or ""
+            self.ctx.guard.check_url(ident)
+            self.tmp = tempfile.mkdtemp(prefix="rt-repo-")
+            dest = os.path.join(self.tmp, "src")
+            res = run_sandboxed(["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "clone",
+                                 "--depth", "1", "--no-tags", "--single-branch", ident, dest],
+                                allowed_names=("git",), limits=self._limits(), timeout_s=300,
+                                cancel_check=self.ctx.cancel_check, workdir=self.tmp,
+                                extra_env={"GIT_TERMINAL_PROMPT": "0"})
+            if res.exit_code != 0:
+                raise ExecutionError(f"git clone from {host} failed: {res.stderr.decode(errors='replace')[:200]}")
+            return dest
+        root = os.path.realpath(os.environ.get(REPO_ROOT_ENV, os.getcwd()))
+        path = os.path.realpath(ident if os.path.isabs(ident) else os.path.join(root, ident))
+        if not (path == root or path.startswith(root + os.sep)):
+            raise ScopeViolation(f"repository path must be under {REPO_ROOT_ENV}")
+        if not os.path.isdir(path):
+            raise ExecutionError("repository path does not exist in this worker")
+        return path
+
+    def _limits(self):
+        from redteam.integrations.base import ResourceLimits
+
+        return ResourceLimits(cpu_seconds=300, memory_mb=1024)
+
+    def __exit__(self, *exc: object) -> None:
+        if self.tmp:
+            shutil.rmtree(self.tmp, ignore_errors=True)
