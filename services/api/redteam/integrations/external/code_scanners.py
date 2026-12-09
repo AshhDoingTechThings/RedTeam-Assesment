@@ -125,3 +125,52 @@ def parse_trivy(raw: bytes, asset_id: str | None) -> list[NormalizedFinding]:
                 evidence=[EvidenceItem("tool_output", {"id": m.get("ID"), "target": target})],
                 reproduction=[f"trivy config {target}"], dedupe_key=f"{m.get('ID')}:{target}"))
     return out
+
+
+class TrivyAdapter(CliAdapter):
+    binary = "trivy"
+    version_args = ("--version",)
+    metadata = ToolMetadata(
+        name="trivy", display_name="Trivy", categories=("code.dependencies",), target_types=("repository",),
+        modes=(Mode.passive,), timeout_seconds=1200, builtin=False, output_format="json",
+        limits=ResourceLimits(cpu_seconds=1200, memory_mb=4096),
+        documentation="Runs `trivy fs --format json --scanners vuln,misconfig`. The vulnerability DB is "
+                      "pre-fetched into the scanner image cache; set params.offline=true to skip updates.",
+        install_hint="https://aquasecurity.github.io/trivy (pinned in scanner.Dockerfile).",
+    )
+
+    def scan(self, request: ToolRequest, ctx: ToolContext) -> ToolResult:
+        with RepositoryStage(request, ctx) as path:
+            argv = [self.binary, "fs", "--format", "json", "--scanners", "vuln,misconfig", "--quiet", "--exit-code",
+                    "0"]
+            if request.params.get("offline"):
+                argv += ["--skip-db-update", "--offline-scan"]
+            argv.append(path)
+            res = self.execute(argv, request, ctx)
+            if res.exit_code != 0:
+                return ToolResult(status="failed", error=res.stderr.decode(errors="replace")[:500])
+            findings = parse_trivy(res.stdout, request.asset.get("id"))
+        return ToolResult(findings=findings, raw_output=res.stdout, stats={"results": len(findings)})
+
+
+# ---------------------------------------------------------------- Gitleaks
+def parse_gitleaks(raw: bytes, root: str, asset_id: str | None) -> list[NormalizedFinding]:
+    data = json.loads(raw or b"[]") if raw and raw.strip() else []
+    out = []
+    for leak in data[:1000]:
+        path = _rel(str(leak.get("File", "")), root)
+        line = leak.get("StartLine", 0)
+        commit = str(leak.get("Commit", ""))[:12]
+        out.append(NormalizedFinding(
+            type_key="secret_in_repository", title=f"{leak.get('Description') or leak.get('RuleID')} in {path}",
+            category="code.secrets", asset_id=asset_id, endpoint=f"{path}:{line}", component=path,
+            description=f"Gitleaks rule `{leak.get('RuleID')}` matched in {path} line {line}"
+                        + (f" (commit {commit})" if commit else "") + ". The secret value is not stored.",
+            verification="validated", confidence="medium",
+            # Deliberately drop Secret/Match fields: never persist credential material, even redacted.
+            evidence=[EvidenceItem("tool_output", {"rule": leak.get("RuleID"), "file": path, "line": line,
+                                                   "commit": commit, "entropy": leak.get("Entropy"),
+                                                   "fingerprint": str(leak.get("Fingerprint", ""))[:120]})],
+            reproduction=["gitleaks detect --source . --redact", f"Inspect {path}:{line}"],
+            dedupe_key=f"{leak.get('RuleID')}:{path}:{line}"))
+    return out
