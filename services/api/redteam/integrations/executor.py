@@ -70,3 +70,87 @@ def _limits_preexec(limits: ResourceLimits) -> Callable[[], None]:
                 resource.setrlimit(res, (value, value))
 
     return _apply
+
+
+def run_sandboxed(argv: list[str], *, allowed_names: Sequence[str], limits: ResourceLimits, timeout_s: int,
+                  cancel_check: Callable[[], bool], extra_env: dict[str, str] | None = None,
+                  workdir: str | None = None, max_output_bytes: int = 20 * 1024 * 1024,
+                  stdin: bytes | None = None) -> ProcessResult:
+    if not argv:
+        raise ExecutionError("empty argv")
+    binary = resolve_binary(argv[0], allowed_names)
+    if binary is None:
+        raise ExecutionError(f"{argv[0]} is not installed in this worker image")
+    for a in argv:
+        if "\x00" in a:
+            raise ExecutionError("NUL byte in argument")
+    env = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
+    env["HOME"] = workdir or tempfile.gettempdir()
+    env.update(extra_env or {})
+    own_dir = workdir is None
+    cwd = workdir or tempfile.mkdtemp(prefix="rt-tool-")
+    started = time.monotonic()
+    proc = subprocess.Popen(  # noqa: S603 - argv list, allow-listed absolute binary, no shell
+        [binary, *argv[1:]], cwd=cwd, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=_limits_preexec(limits),  # noqa: PLW1509 - see _limits_preexec
+        start_new_session=True, close_fds=True,  # own process group so the whole tree can be killed
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    truncated = {"v": False}
+
+    def _reader(stream, sink: list[bytes], cap: int) -> None:
+        size = 0
+        for chunk in iter(lambda: stream.read(65536), b""):
+            if size < cap:
+                sink.append(chunk[: cap - size])
+            else:
+                truncated["v"] = True
+            size += len(chunk)
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_chunks, max_output_bytes), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_chunks, 256 * 1024), daemon=True)
+    t_out.start()
+    t_err.start()
+    if stdin:
+        assert proc.stdin is not None
+        proc.stdin.write(stdin)
+        proc.stdin.close()
+
+    def _kill() -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    try:
+        while proc.poll() is None:
+            if cancel_check():
+                _kill()
+                raise AssessmentCancelled("tool execution cancelled")
+            if time.monotonic() - started > timeout_s:
+                _kill()
+                raise ExecutionTimeout(f"{os.path.basename(binary)} exceeded {timeout_s}s timeout")
+            time.sleep(0.2)
+    finally:
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        if own_dir:
+            shutil.rmtree(cwd, ignore_errors=True)
+    return ProcessResult(argv=[binary, *argv[1:]], exit_code=proc.returncode, stdout=b"".join(out_chunks),
+                         stderr=b"".join(err_chunks), duration_s=time.monotonic() - started,
+                         stdout_truncated=truncated["v"])
+
+
+def binary_version(name: str, args: Sequence[str], allowed: Sequence[str], timeout_s: int = 20) -> tuple[bool, str]:
+    try:
+        res = run_sandboxed([name, *args], allowed_names=allowed, limits=ResourceLimits(cpu_seconds=30),
+                            timeout_s=timeout_s, cancel_check=lambda: False)
+    except ExecutionError as exc:
+        return False, str(exc)
+    text = (res.stdout or res.stderr).decode(errors="replace").strip().splitlines()
+    return res.exit_code == 0, (text[0][:120] if text else "")
