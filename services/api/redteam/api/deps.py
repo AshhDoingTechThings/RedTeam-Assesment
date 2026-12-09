@@ -103,3 +103,68 @@ def principal(request: Request, db: Session = Depends(get_db)) -> Principal:
 
 def principal_pre_mfa(request: Request, db: Session = Depends(get_db)) -> Principal:
     return current_session(request, db, require_mfa=False)
+
+
+@dataclass
+class OrgContext:
+    principal: Principal
+    org_id: uuid.UUID
+    role: str
+    permissions: set[str]
+
+    @property
+    def user_id(self) -> uuid.UUID:
+        return self.principal.user.id
+
+    def require(self, perm: str) -> None:
+        if perm not in self.permissions:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"missing permission {perm}")
+
+
+def org_context(org_id: uuid.UUID, p: Principal = Depends(principal), db: Session = Depends(get_db)) -> OrgContext:
+    m = db.execute(select(Membership).where(Membership.org_id == org_id, Membership.user_id == p.user.id)
+                   ).scalar_one_or_none()
+    if m is None:
+        # Same response as a missing organization: never confirm existence of other tenants.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "organization not found")
+    set_tenant_context(db, org_id)
+    return OrgContext(principal=p, org_id=org_id, role=m.role.name, permissions=role_permissions(m.role.name))
+
+
+def require(perm: str):
+    def dep(ctx: OrgContext = Depends(org_context)) -> OrgContext:
+        ctx.require(perm)
+        return ctx
+
+    return dep
+
+
+class SlidingWindowLimiter:
+    """Per-key sliding window limiter (in-process; put a shared limiter at the ingress for multi-replica)."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = Lock()
+
+    def hit(self, key: str, limit: int, window_s: float) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= now - window_s:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            if len(self._hits) > 100_000:
+                self._hits.clear()
+            return True
+
+
+limiter = SlidingWindowLimiter()
+
+
+def get_or_404(db: Session, model, obj_id: uuid.UUID, org_id: uuid.UUID):
+    obj = db.get(model, obj_id)
+    if obj is None or getattr(obj, "org_id", None) != org_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{model.__name__} not found")
+    return obj
