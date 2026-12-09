@@ -63,3 +63,11 @@ Method: STRIDE over the data flows in [architecture.md](architecture.md). This p
 | Denial of service | API flooding | Per-client-IP sliding-window limit on `/api/*`, plus tighter per-IP and per-email limits on login, registration and MFA; 2 MiB request body cap (in-process; see residual risks) |
 | Elevation of privilege | Viewer or analyst performing admin actions | Permission checks on every route (`require()`); tested per role |
 | Elevation of privilege | Scanner compromise pivoting to the control plane | No database credentials, no master key, separate networks, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, no Docker socket |
+
+## Residual risks and open items
+
+- **Shared-secret envelopes**: the scanner holds `RT_SIGNING_KEY`, so a compromised scanner could forge envelopes for other scanners. Plan: Ed25519, with the private key held only by the orchestrator.
+- **In-process rate limiter**: limits are per replica. Multi-replica deployments need the Redis-backed limiter.
+- **LLM provider**: target excerpts (redacted) leave the boundary when an LLM is enabled. Default is `RT_LLM_PROVIDER=none`.
+- **External tools**: ZAP, Nuclei, Semgrep, Trivy and Gitleaks have not been exercised live in this environment. Their output parsers are unit-tested (`test_execution.py`) against representative output samples only.
+- **Container images and k8s manifests**: written but not built or deployed in this environment.
