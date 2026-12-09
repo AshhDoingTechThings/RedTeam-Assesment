@@ -86,3 +86,43 @@ Not included, so provide your own:
 - A CNI that enforces NetworkPolicy (Calico, Cilium)
 
 Run the scanner on a separate node pool, ideally with a dedicated egress IP that customers can allowlist and recognise.
+
+## Scaling notes
+
+- **API rate limiting and login lockout counters**: the sliding-window limiter is in-process. With more than one API replica, effective limits multiply. Use sticky routing or implement the Redis limiter before scaling out. Lockout itself is stored in the database and is safe.
+- **Orchestrator** workers can scale horizontally. Stall recovery (every 15 min) resumes assessments whose worker died.
+- **Scanner** workers scale horizontally. Concurrency per target is bounded by the scope policy, not the worker count.
+
+## Backup and recovery
+
+- **PostgreSQL**: continuous WAL archiving / PITR and daily base backups. Test restores.
+- **Evidence bucket**: versioning, with replication or object lock. Back it up together with the database: evidence rows hold SHA-256 digests of the objects, and `GET …/evidence/{id}/verify` detects mismatches after a restore.
+- **Keys**: escrow `RT_MASTER_KEY` and `RT_SIGNING_KEY` in your KMS, separately from the data backups.
+- **After restore**:
+  - run `python -m redteam.cli verify-audit` (verifies every organization's audit chain)
+  - spot-check evidence integrity
+  - confirm `/readyz`
+- A full disaster-recovery runbook with RPO/RTO targets is still to be written.
+
+## Operational checks
+
+| Check | How |
+|---|---|
+| Liveness / readiness | `GET /healthz`, `GET /readyz` |
+| Metrics | Prometheus scrapes `api:8000/metrics` with the bearer token. Exported: `rt_http_requests_total`, `rt_http_request_seconds`, `rt_agent_tasks_total` (by tool and final status). |
+| Tool health | `python -m redteam.cli tools` or the Integrations page |
+| Audit integrity | `python -m redteam.cli verify-audit`, or **Audit Logs → Verify chain** |
+| Tracing | Set `RT_OTEL_EXPORTER_ENDPOINT` (OTLP/HTTP) |
+
+## Hardening checklist
+
+- [ ] `RT_ENVIRONMENT=production`, three distinct random keys from a secret manager
+- [ ] TLS everywhere; `RT_COOKIE_SECURE=true`; HSTS at the proxy
+- [ ] `RT_TRUSTED_PROXY_CIDRS` set to the real proxy range only
+- [ ] Database role is not a superuser and does not own other databases (RLS is bypassed by superusers)
+- [ ] Scanner has no route to the control network, cloud metadata or internal ranges (verify with a probe)
+- [ ] `RT_ALLOW_PRIVATE_TARGETS_GLOBALLY=false`
+- [ ] `RT_METRICS_TOKEN` set; `/metrics` not exposed publicly
+- [ ] `RT_LLM_PROVIDER=none` unless your data-processing terms allow sending redacted target excerpts to the provider
+- [ ] Owners have MFA enabled
+- [ ] Backups and restore drills scheduled
