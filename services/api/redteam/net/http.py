@@ -116,3 +116,123 @@ def _parse_retry_after(value: str | None) -> float | None:
             return max(0.0, (dt - datetime.now(UTC)).total_seconds())
         except (TypeError, ValueError):
             return None
+
+
+class ScopedHttpClient:
+    def __init__(self, guard: ScopeGuard, *, budget: RequestBudget, rate: RateController,
+                 cancel_check: Callable[[], bool], timeout: float = 15.0, max_body_bytes: int = 2 * 1024 * 1024,
+                 max_retries: int = 3, transport: httpx.BaseTransport | None = None):
+        self.guard = guard
+        self.budget = budget
+        self.rate = rate
+        self.cancel_check = cancel_check
+        self.timeout = timeout
+        self.max_body_bytes = max_body_bytes
+        self.max_retries = max_retries
+        self.request_count = 0
+        self.exchanges: list[HttpExchange] = []
+        self._client = httpx.Client(timeout=timeout, follow_redirects=False, verify=True, transport=transport,
+                                    trust_env=False)  # never route through ambient proxies
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> ScopedHttpClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _send_once(self, method: str, url: str, headers: dict[str, str], content: bytes | None) -> httpx.Response:
+        if self.cancel_check():
+            raise AssessmentCancelled("assessment cancelled")
+        resolved = self.guard.check_url(url)
+        assert resolved is not None
+        parts = urlsplit(url)
+        ip = resolved.pinned
+        ip_host = f"[{ip}]" if ":" in ip else ip
+        netloc = ip_host + (f":{parts.port}" if parts.port else "")
+        pinned_url = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
+        req_headers = dict(headers)
+        host_header = parts.hostname or ""
+        if parts.port:
+            host_header += f":{parts.port}"
+        req_headers["Host"] = host_header
+        extensions = {"sni_hostname": parts.hostname} if parts.scheme == "https" else {}
+        self.budget.consume()
+        self.rate.acquire()
+        try:
+            self.request_count += 1
+            req = self._client.build_request(method, pinned_url, headers=req_headers, content=content,
+                                             extensions=extensions)
+            resp = self._client.send(req, stream=True)
+            try:
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= self.max_body_bytes:
+                        break
+                resp._content = b"".join(chunks)[: self.max_body_bytes]  # type: ignore[attr-defined]
+                resp.extensions["rt_truncated"] = total >= self.max_body_bytes
+            finally:
+                resp.close()
+            return resp
+        finally:
+            self.rate.release()
+
+    def request(self, method: str, url: str, *, identity: IdentityMaterial = ANONYMOUS,
+                headers: dict[str, str] | None = None, content: bytes | None = None,
+                follow_redirects: bool = True, max_redirects: int = 5) -> HttpExchange:
+        method = method.upper()
+        base_headers = {"User-Agent": get_settings().outbound_user_agent, "Accept": "*/*"}
+        base_headers.update(headers or {})
+        identity.apply(base_headers)
+        redirects: list[str] = []
+        current = url
+        started = time.monotonic()
+        attempt = 0
+        while True:
+            resp = self._send_once(method, current, base_headers, content)
+            if resp.status_code in (429, 503):
+                self.rate.on_throttled()
+                attempt += 1
+                if attempt > self.max_retries:
+                    raise TargetRateLimited(f"target answered {resp.status_code} after {self.max_retries} retries")
+                self.rate.backoff(attempt, _parse_retry_after(resp.headers.get("retry-after")))
+                continue
+            self.rate.on_success()
+            if follow_redirects and resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                if len(redirects) >= max_redirects:
+                    break
+                nxt = urljoin(current, resp.headers["location"])
+                try:
+                    self.guard.check_url(nxt, resolve=False)
+                except ScopeViolation as exc:
+                    # Do not follow redirects leaving scope; record where it pointed.
+                    redirects.append(f"BLOCKED -> {nxt} ({exc.reason})")
+                    break
+                redirects.append(nxt)
+                if urlsplit(nxt).netloc != urlsplit(current).netloc:
+                    # Never forward credentials to a different host, even an in-scope one.
+                    for h in ("Authorization", "Cookie"):
+                        base_headers.pop(h, None)
+                current = nxt
+                if resp.status_code == 303:
+                    method, content = "GET", None
+                continue
+            break
+        exchange = HttpExchange(
+            method=method, url=url, final_url=current, status=resp.status_code,
+            request_headers={k: v for k, v in base_headers.items() if k.lower() != "host"},
+            response_headers=list(resp.headers.multi_items()), body=resp.content,
+            elapsed_ms=int((time.monotonic() - started) * 1000), identity=identity.label,
+            redirects=redirects, truncated=bool(resp.extensions.get("rt_truncated")),
+            timestamp=datetime.now(UTC).isoformat(),
+        )
+        self.exchanges.append(exchange)
+        return exchange
+
+    def get(self, url: str, **kw: Any) -> HttpExchange:
+        return self.request("GET", url, **kw)
