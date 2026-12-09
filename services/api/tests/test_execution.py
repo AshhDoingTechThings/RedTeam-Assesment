@@ -139,3 +139,86 @@ def test_executor_timeout_and_cancellation() -> None:
     with pytest.raises(AssessmentCancelled):
         run_sandboxed(["sleep", "30"], allowed_names=("sleep",), limits=ResourceLimits(), timeout_s=30,
                       cancel_check=lambda: True)
+
+
+def test_executor_output_cap() -> None:
+    res = run_sandboxed(["seq", "1", "200000"], allowed_names=("seq",), limits=ResourceLimits(), timeout_s=20,
+                        cancel_check=lambda: False, max_output_bytes=1000)
+    assert len(res.stdout) == 1000 and res.stdout_truncated
+
+
+# ---------------------------------------------------------------- signed scanner jobs
+def _auth_payload(snapshot: ScopeSnapshot) -> dict:
+    d = {**snapshot.__dict__, "assets": list(snapshot.assets)}
+    d.pop("extra", None)
+    return {"scope_snapshot": d, "statement": "stmt", "responsible": "u",
+            "signature": sign(snapshot_payload(d, "stmt", "u"), AUTH_SIGNATURE_PURPOSE), "revoked": False}
+
+
+def _job(**kw):
+    from redteam.workers.jobs import build_job
+
+    snap = lab_snapshot()
+    args = {"task_id": "t1", "assessment_id": "as1", "tool": "rt-web-config", "category_key": "web.headers", "mode": "passive",
+                "asset": dict(snap.assets[0]), "target": "http://127.0.0.1:9/", "params": {},
+                "authorization": _auth_payload(snap), "budget": 10,
+                "identities": [{"identity_id": "i1", "label": "alice", "auth_type": "bearer", "secret": "alice-secret"}],
+                "secrets": {}}
+    args.update(kw)
+    return build_job(**args)
+
+
+def test_job_credentials_are_sealed_and_signature_enforced() -> None:
+    from redteam.workers.jobs import JobRejected, execute_job
+
+    job = _job()
+    assert "alice-secret" not in json.dumps(job)
+    forged = json.loads(json.dumps(job))
+    forged["body"]["target"] = "http://127.0.0.1:9/admin"
+    with pytest.raises(JobRejected):
+        execute_job(forged)
+    expired = _job()
+    expired["body"]["expires_at"] = 0
+    with pytest.raises(JobRejected):
+        execute_job(expired)
+
+
+def test_job_rejects_tool_category_mismatch_and_unapproved_intrusive() -> None:
+    from redteam.workers.jobs import JobRejected, execute_job
+
+    with pytest.raises(JobRejected):
+        execute_job(_job(tool="rt-exposure", category_key="web.headers"))
+    with pytest.raises(JobRejected):
+        execute_job(_job(tool="rt-session-invalidation", category_key="auth.session_invalidation", mode="intrusive"))
+
+
+def test_job_blocked_when_category_not_authorized() -> None:
+    from redteam.workers.jobs import execute_job
+
+    out = execute_job(_job(tool="rt-web-config", category_key="web.cors", mode="safe_active"))
+    assert out["status"] == "blocked"
+
+
+def test_job_result_never_contains_credentials() -> None:
+    from redteam.workers.jobs import execute_job
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        # A malicious target echoes the credential back in the body.
+        return httpx.Response(200, text=f"echo {req.headers.get('authorization', '')}")
+
+    out = execute_job(_job(tool="rt-web-config", category_key="web.headers"), transport=httpx.MockTransport(handler))
+    assert out["status"] in ("succeeded", "partial")
+    assert "alice-secret" not in json.dumps(out)
+
+
+# ---------------------------------------------------------------- tool parsers & health
+def test_semgrep_parser() -> None:
+    raw = json.dumps({"results": [{"check_id": "python.lang.security.audit.eval", "path": "/repo/app.py",
+                                   "start": {"line": 12}, "extra": {"message": "eval on user input",
+                                                                    "severity": "ERROR",
+                                                                    "metadata": {"cwe": ["CWE-95: Eval Injection"],
+                                                                                 "confidence": "HIGH"}}}],
+                      "errors": []}).encode()
+    findings, _errors = parse_semgrep(raw, "/repo", "a1")
+    assert findings[0].endpoint == "app.py:12" and findings[0].cwe == "CWE-95" and findings[0].severity == "high"
+    assert findings[0].verification == "suspected"
