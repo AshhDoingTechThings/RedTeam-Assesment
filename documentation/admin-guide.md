@@ -87,3 +87,57 @@ The operation page shows:
 - live activity, built from the audit trail
 
 **Emergency stop** cancels all running and queued tasks. Running tools stop at their next request or are killed.
+
+## Reading results
+
+**Verification levels**:
+
+| Level | Meaning |
+|---|---|
+| Confirmed | Impact proven with evidence, for example a canary returned to an unauthorized identity, or a session usable after logout |
+| Validated | Weakness reproduced by a controlled check, with evidence recorded |
+| Suspected | Indicator from a check or external tool that was not reproduced. Validate manually. |
+| Unverified | Check inconclusive. Treat the area as untested. |
+
+**Coverage** lists each category as:
+- *tested – findings*
+- *tested – passed*
+- *not tested*, with the reason (tool not installed, needs an identity, not authorized, cancelled)
+- *failed*
+
+*Not tested is never counted as passed*, either in the portal or in reports.
+
+**Site-wide findings** (missing headers, CORS, cookie flags) appear once per origin, with the list of affected URLs.
+
+**Triage**: set a finding to `in_remediation`, `accepted_risk` or `false_positive`, with a comment. **Fixed** can be set only by a retest that no longer reproduces the issue: run **Retest open findings** on the operation page.
+
+**Evidence** (Evidence Centre or the finding page) is shown as redacted text. **Verify integrity** recomputes its SHA-256. Every view is audited.
+
+## Reports
+
+Generate PDF, HTML or JSON from the operation page. Each report includes:
+
+1. Cover (organization, project, assessment, status, dates, CONFIDENTIAL classification)
+2. Executive summary (deterministic; an AI narrative, if enabled, is labelled advisory)
+3. Assessment scope
+4. Authorization details (signed record, validity, responsible person)
+5. Application architecture (observed routes, API operations, forms, technologies)
+6. Asset inventory
+7. Testing methodology (OWASP WSTG, ASVS, API Top 10, CVSS v3.1; every task with its tool, mode and status; verification level definitions)
+8. Authentication assessment
+9. Authorization assessment
+10. API security assessment
+11. Database security assessment
+12. Data exposure assessment
+13. Infrastructure assessment
+14. Vulnerability register
+15. Verified evidence (per finding: evidence references, reproduction steps, affected URLs)
+16. Risk analysis
+17. Remediation recommendations
+18. Retest results
+19. Limitations, including the coverage table
+20. Final security posture
+
+Sections 8 to 13 each list their categories as tested with findings, tested and passed, or **not tested** with the reason. A domain outside the assessment's scope says *"Not in scope of this assessment - untested"*, never "passed".
+
+Downloads are audited, and the report's SHA-256 is in the `X-Report-SHA256` header and on the Reports page.
