@@ -176,3 +176,24 @@ def test_full_assessment_lifecycle(api, lab) -> None:
                   "session_not_invalidated_on_logout", "missing_csp"):
         assert after[fixed]["status"] == "fixed", (fixed, after[fixed]["status"], after[fixed]["retest_result"])
         assert after[fixed]["retest_result"] == "fixed"
+
+
+def test_assessment_cannot_exceed_authorized_categories(api, lab) -> None:
+    t = setup_target(api, lab)
+    r = api.post("/api/v1/orgs/{org}/assessments", {"authorization_id": t["auth"], "name": "x",
+                                                    "categories": ["web.dast_active"]})
+    assert r.status_code == 422 and "not covered" in r.text
+
+
+def test_authorization_requires_verified_ownership(api, lab) -> None:
+    api.register("o2@acme-security.com")
+    pid = api.post("/api/v1/orgs/{org}/projects", {"name": "P"}).json()["id"]
+    asset = api.post(f"/api/v1/orgs/{{org}}/projects/{pid}/assets", {
+        "asset_type": "web_application", "name": "Unverified", "identifier": "https://example.com"}).json()
+    policy = api.post(f"/api/v1/orgs/{{org}}/projects/{pid}/scope-policies", {
+        "name": "s", "asset_ids": [asset["id"]], "allowed_hosts": ["example.com"],
+        "allowed_categories": ["web.headers"]}).json()
+    r = api.post(f"/api/v1/orgs/{{org}}/projects/{pid}/authorizations", {
+        "scope_policy_id": policy["id"], "confirm": True,
+        "statement": "Attempting to authorize testing of a site whose ownership was never verified."})
+    assert r.status_code == 422 and "not verified" in r.text
