@@ -54,3 +54,78 @@ All of them use `ScopedHttpClient`. Every request:
 | `rt-session-invalidation` | Uses the identity's session, logs out, then reuses the session. A 2xx after logout is confirmed. Consumes the session, so it is intrusive and needs approval. | One identity with `logout_url` / `protected_url` attributes on the asset |
 | `rt-db-audit` | Read-only session with a 5s statement timeout. Catalog metadata only: superuser login roles, PUBLIC privileges, RLS on tables, TLS, password hashing, connection logging. Never reads table rows. | A `postgres_audit` integration (DSN in the vault) linked to a `database` asset |
 | `rt-cloud-aws` | Read-only: S3 public ACL/policy and Block Public Access, security groups open to the internet on admin ports, IAM console users without MFA, root access keys. API errors are recorded as notes, so a check that did not run is visible. | `uv sync --extra cloud`, plus an `aws` integration holding credentials for a role with the AWS-managed `SecurityAudit` policy |
+
+## External tools
+
+External tools open their own connections, so `ScopedHttpClient` does not cover them. Compensating controls:
+- The target is scope-checked, including DNS resolution, before launch.
+- Only in-scope URLs plus host and path restrictions are passed to the tool.
+- Out-of-band interaction (interactsh) and update checks are disabled.
+- The executor runs each tool with:
+  - argv only, for allowlisted binaries
+  - a fresh sandbox directory
+  - a scrubbed environment
+  - rlimits on CPU, address space, open files and file size
+  - a timeout and a cap on output size
+  - its own process group, killed on cancel or timeout
+- In production the scanner runs on an egress-filtered network that denies private, link-local and metadata ranges (compose `egress` network, k8s `NetworkPolicy`).
+- Active or attack modes (`web.dast_active`) are intrusive and always need human approval.
+- Tool findings arrive as **suspected** unless the tool supplies reproducible evidence. The platform never promotes them to confirmed on the tool's word alone.
+
+### Semgrep (code.sast)
+- **Install**:
+  - In the scanner image: semgrep 1.128.1 in an isolated venv.
+  - Locally: `pipx install semgrep==1.128.1`.
+- **Configuration**:
+  - A `repository` asset whose identifier is a directory under `RT_REPOSITORY_ROOT`, or an HTTPS git URL, which is shallow-cloned into the sandbox.
+  - Compose mounts `RT_REPOSITORIES_DIR` read-only at `/repos`.
+  - Default rulesets: `p/owasp-top-ten`, `p/secrets`.
+  - Runs with `--metrics=off`. Matched source lines are not copied into evidence.
+- **Health**: `semgrep --version`.
+
+### Trivy (code.dependencies)
+- **Install**:
+  - Scanner image: trivy 0.64.1, verified against the vendor checksum file.
+  - Locally: `brew install trivy`.
+- **Configuration**:
+  - Same repository requirements as Semgrep.
+  - Runs `trivy fs --scanners vuln,misconfig`.
+  - Pass `params.offline=true` to use only the pre-fetched DB.
+- **Health**: `trivy --version`.
+
+### Gitleaks (code.secrets)
+- **Install**:
+  - Scanner image: gitleaks 8.27.2, checksum-verified.
+  - Locally: `brew install gitleaks`.
+- **Configuration**:
+  - Same repository requirements.
+  - Runs with `--redact`, and the normalizer also drops secret values.
+- **Health**: `gitleaks version`.
+
+### Nuclei (web.dast_active, intrusive)
+- **Install**:
+  - Scanner image: nuclei 3.4.7, checksum-verified.
+  - Templates are baked in under `RT_NUCLEI_HOME=/opt/nuclei`.
+- **Configuration**:
+  - Rate-limited to the scope policy.
+  - Template tags `dos`, `fuzz` and `brute-force` are excluded.
+  - Runs with `-no-interactsh -disable-update-check`.
+- **Health**: `nuclei -version`.
+
+### OWASP ZAP (web.dast_passive / web.dast_active)
+- **Install**: `docker compose --profile zap up -d zap` (image `zaproxy/zap-stable:2.16.1`).
+- **Configuration**:
+  - `ZAP_API_KEY` is required for the daemon.
+  - The scanner needs `RT_ZAP_API_URL=http://zap:8090` and `RT_ZAP_API_KEY`.
+  - The adapter creates a context restricted to the authorized hosts and paths, spiders, and waits for passive scanning.
+  - The active scan runs only for `web.dast_active`.
+- **Health**: calls the ZAP API `core/view/version`. Reports `not_installed` when `RT_ZAP_API_URL` is unset.
+
+### Playwright (evidence.screenshot)
+- **Install**:
+  - Locally: `uv sync --extra browser && .venv/bin/playwright install chromium`.
+  - Scanner image: build with `SCANNER_WITH_BROWSER=true` (sets the `WITH_BROWSER` build argument).
+- **Configuration**:
+  - Every browser request is intercepted.
+  - Anything the scope guard does not allow (third-party, internal) is aborted.
+- **Health**: imports Playwright and reports its version.
