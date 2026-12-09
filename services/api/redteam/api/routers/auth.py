@@ -66,3 +66,75 @@ def _me(db: Session, user: User, mfa_pending: bool = False) -> MeOut:
 def _slug(name: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "org"
     return f"{base}-{uuid.uuid4().hex[:6]}"
+
+
+@router.post("/register", response_model=MeOut, status_code=201)
+def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)) -> MeOut:
+    if not limiter.hit(f"register:{client_ip(request)}", 10, 3600):
+        raise HTTPException(429, "too many registrations from this address")
+    problems = password_problems(body.password, body.email)
+    if problems:
+        raise HTTPException(422, "password " + "; ".join(problems))
+    email = body.email.lower()
+    if db.execute(select(User.id).where(func.lower(User.email) == email)).first():
+        raise HTTPException(409, "an account with this email already exists")
+    user = User(email=email, full_name=body.full_name.strip(), password_hash=hash_password(body.password))
+    org = Organization(name=body.organization_name.strip(), slug=_slug(body.organization_name))
+    db.add_all([user, org])
+    db.flush()
+    db.add(Membership(org_id=org.id, user_id=user.id, role_id=get_role(db, "owner").id))
+    set_tenant_context(db, org.id)
+    audit(db, org_id=org.id, actor_type="user", actor_id=user.id, action="org.created", resource_type="organization",
+          resource_id=org.id, ip=client_ip(request), details={"name": org.name})
+    _set_session(db, response, user, request, mfa_verified=True)
+    db.flush()
+    return _me(db, user)
+
+
+@router.post("/login", response_model=MeOut)
+def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)) -> MeOut:
+    ip = client_ip(request)
+    email = body.email.lower()
+    if not limiter.hit(f"login-ip:{ip}", 30, 300) or not limiter.hit(f"login-email:{email}", 10, 300):
+        raise HTTPException(429, "too many login attempts; try again later")
+    user = db.execute(select(User).where(func.lower(User.email) == email)).scalar_one_or_none()
+    s = get_settings()
+    now = utcnow()
+    if user is not None and user.locked_until is not None:
+        locked = user.locked_until if user.locked_until.tzinfo else user.locked_until.replace(tzinfo=now.tzinfo)
+        if locked > now:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
+    ok = verify_password(body.password, user.password_hash if user else None)
+    if not ok or user is None or not user.is_active:
+        if user is not None:
+            user.failed_logins += 1
+            if user.failed_logins >= s.login_max_failures:
+                user.locked_until = now + timedelta(minutes=s.login_lockout_minutes)
+                user.failed_logins = 0
+            audit(db, org_id=None, actor_type="user", actor_id=user.id, action="auth.login_failed", ip=ip)
+            # Persist the counter/lockout and audit entry: the request session rolls back on HTTPException.
+            db.commit()
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
+    user.failed_logins = 0
+    user.last_login_at = now
+    _set_session(db, response, user, request, mfa_verified=not user.mfa_enabled)
+    audit(db, org_id=None, actor_type="user", actor_id=user.id, action="auth.login", ip=ip,
+          details={"mfa_pending": user.mfa_enabled})
+    db.flush()
+    return _me(db, user, mfa_pending=user.mfa_enabled)
+
+
+@router.post("/mfa/verify", response_model=MeOut)
+def mfa_verify(body: MfaCodeIn, request: Request, response: Response, p: Principal = Depends(principal_pre_mfa),
+               db: Session = Depends(get_db)) -> MeOut:
+    if not limiter.hit(f"mfa:{p.user.id}", 10, 300):
+        raise HTTPException(429, "too many attempts")
+    if not p.user.mfa_enabled or not p.user.mfa_secret_enc:
+        raise HTTPException(400, "MFA not enabled")
+    secret = decrypt(p.user.mfa_secret_enc, purpose=MFA_PURPOSE, aad=str(p.user.id).encode()).decode()
+    if not verify_totp(secret, body.code):
+        raise HTTPException(401, "invalid code")
+    p.session.revoked_at = utcnow()  # rotate the session on privilege change (session fixation defence)
+    _set_session(db, response, p.user, request, mfa_verified=True)
+    db.flush()
+    return _me(db, p.user)
