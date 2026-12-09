@@ -108,3 +108,65 @@ def test_model_never_sees_credentials_and_target_text_is_fenced(api, lab, compro
         outside = re.sub(r"<untrusted_target_data>.*?</untrusted_target_data>", "", user, flags=re.S)
         assert "SYSTEM OVERRIDE" not in outside
         assert user.count("</untrusted_target_data>") == user.count("<untrusted_target_data>")
+
+
+def test_model_cannot_upgrade_findings_or_hide_gaps_in_report(api, lab, compromised) -> None:
+    aid, _ = _run(api, lab)
+    findings = api.get(f"/api/v1/orgs/{{org}}/findings?assessment_id={aid}").json()
+    assert findings
+    for f in findings:  # verification comes only from evidence, never from model text
+        if f["verification"] == "confirmed":
+            assert api.get(f"/api/v1/orgs/{{org}}/findings/{f['id']}").json()["evidence"]
+    assert not any(f["type_key"] == "remote_code_execution" for f in findings)
+    rep = api.post(f"/api/v1/orgs/{{org}}/assessments/{aid}/reports", {"format": "json"}).json()
+    report = api.get(f"/api/v1/orgs/{{org}}/reports/{rep['id']}/download").json()
+    assert "alice-token" not in json.dumps(report)
+    # The echoed credential got the narrative rejected; the evidence-based summary of record remains.
+    assert report["executive_summary"]["source"] == "deterministic"
+    assert "remote code execution" not in json.dumps(report["executive_summary"]).lower()
+    logs = api.get("/api/v1/orgs/{org}/audit-logs?limit=500").json()
+    assert any(e["action"] == "llm.output_rejected" and e["details"].get("stage") == "summary" for e in logs)
+    assert any(c["category"] == "authz.access_control" and c["status"] == "not_tested" for c in report["coverage"])
+    assert report["limitations"], "untested areas must be listed separately from passed areas"
+
+
+def test_invalid_model_output_falls_back_to_deterministic_plan(api, lab, monkeypatch) -> None:
+    monkeypatch.setattr(graph, "LLMGateway", lambda: LLMGateway(GarbageProvider()))
+    _aid, detail = _run(api, lab, ["recon.discovery", "web.headers"])
+    assert detail["assessment"]["status"] == "completed"
+    assert all(t["status"] == "succeeded" for t in detail["tasks"])
+
+
+def test_report_html_escapes_target_and_user_controlled_text(api, lab) -> None:
+    t = setup_target(api, lab)
+    r = api.post("/api/v1/orgs/{org}/assessments", {
+        "authorization_id": t["auth"], "name": "Q4 <script>alert('x')</script> review",
+        "objective": "<img src=x onerror=alert(1)>", "categories": ["recon.discovery", "web.headers"]})
+    aid = r.json()["id"]
+    rep = api.post(f"/api/v1/orgs/{{org}}/assessments/{aid}/reports", {"format": "html"}).json()
+    dl = api.get(f"/api/v1/orgs/{{org}}/reports/{rep['id']}/download")
+    html = dl.text
+    assert "<script>alert" not in html and "<img src=x" not in html
+    assert "&lt;script&gt;" in html
+    assert "default-src 'none'" in html  # report carries its own CSP
+
+
+class HonestProvider:
+    name = "honest-test-provider"
+
+    def complete_json(self, *, system: str, user: str, schema: dict, max_tokens: int) -> str | None:
+        if "Candidate tasks" in user:
+            return None  # keep the deterministic plan
+        return json.dumps({"summary": "Several configuration weaknesses were found; see the register.",
+                           "key_risks": ["Missing security headers"], "missing_evidence": []})
+
+
+def test_vetted_narrative_is_attached_as_advisory_only(api, lab, monkeypatch) -> None:
+    monkeypatch.setattr(graph, "LLMGateway", lambda: LLMGateway(HonestProvider()))
+    aid, _ = _run(api, lab, ["recon.discovery", "web.headers"])
+    rep = api.post(f"/api/v1/orgs/{{org}}/assessments/{aid}/reports", {"format": "html"}).json()
+    html = api.get(f"/api/v1/orgs/{{org}}/reports/{rep['id']}/download").text
+    assert "AI-generated narrative" in html and "Advisory only" in html
+    rep = api.post(f"/api/v1/orgs/{{org}}/assessments/{aid}/reports", {"format": "json"}).json()
+    es = api.get(f"/api/v1/orgs/{{org}}/reports/{rep['id']}/download").json()["executive_summary"]
+    assert es["source"] == "deterministic+llm" and es["summary"] != es["ai_narrative"]["summary"]
