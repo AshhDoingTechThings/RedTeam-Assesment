@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<title>{{ r.cover.title }}</title>
+<style>
+  :root { --ink:#0f172a; --muted:#475569; --line:#e2e8f0; --navy:#0b1730; --accent:#2563eb; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.55 -apple-system, "Segoe UI", Inter, Roboto, sans-serif; color: var(--ink); margin: 0; background:#f8fafc; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px; background: #fff; }
+  .cover { background: var(--navy); color: #e2e8f0; padding: 56px 40px; border-radius: 6px; margin-bottom: 32px; }
+  .cover h1 { margin: 0 0 8px; font-size: 28px; color: #fff; }
+  .cover .tag { display:inline-block; border:1px solid #334155; padding:2px 10px; border-radius: 3px; font-size: 12px; letter-spacing: .08em; }
+  h2 { border-bottom: 2px solid var(--line); padding-bottom: 6px; margin-top: 40px; font-size: 20px; }
+  h2 small { color: var(--muted); font-weight: 400; font-size: 13px; margin-right: 8px; }
+  h3 { font-size: 16px; margin: 24px 0 6px; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #f1f5f9; font-weight: 600; }
+  .sev { font-weight: 700; text-transform: uppercase; font-size: 11px; padding: 2px 6px; border-radius: 3px; color:#fff; }
+  .sev-critical { background:#7f1d1d; } .sev-high { background:#b91c1c; } .sev-medium { background:#c2410c; }
+  .sev-low { background:#a16207; } .sev-info { background:#475569; }
+  .ver { font-size: 11px; padding: 2px 6px; border-radius: 3px; border:1px solid var(--line); }
+  .ver-confirmed { background:#dcfce7; border-color:#86efac; } .ver-validated { background:#dbeafe; border-color:#93c5fd; }
+  .ver-suspected { background:#fef9c3; border-color:#fde047; } .ver-unverified { background:#f1f5f9; }
+  .cov-not_tested { color:#b91c1c; font-weight:600; } .cov-tested_passed { color:#15803d; } .cov-tested_findings { color:#c2410c; }
+  .finding { border:1px solid var(--line); border-radius: 6px; padding: 16px 18px; margin: 16px 0; page-break-inside: avoid; }
+  pre { background:#0b1730; color:#e2e8f0; padding: 10px; border-radius: 4px; overflow-x: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+  .kv { display:grid; grid-template-columns: 200px 1fr; gap: 4px 12px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .muted { color: var(--muted); }
+  .advisory { border-left: 3px solid var(--muted); padding: 2px 12px; margin: 10px 0; }
+  .posture { font-size: 22px; font-weight: 700; }
+  @media print { body { background:#fff } main { padding: 0 } .finding { break-inside: avoid; } }
+</style>
+</head>
+<body><main>
+<section class="cover">
+  <span class="tag">{{ r.meta.classification }}</span>
+  <h1>{{ r.cover.title }}</h1>
+  <div>{{ r.cover.organization }} &middot; {{ r.cover.project }}</div>
+  <div class="muted" style="color:#94a3b8;margin-top:16px">Assessment {{ r.cover.assessment_id }} &middot; status {{ r.cover.status }}<br>
+  {{ r.cover.started_at or "-" }} &rarr; {{ r.cover.completed_at or "-" }} &middot; generated {{ r.meta.generated_at }}</div>
+</section>
+
+<h2><small>2</small>Executive Summary</h2>
+<p>{{ r.executive_summary.summary }}</p>
+<table><tr>{% for s, n in r.executive_summary.severity_counts.items() %}<th><span class="sev sev-{{ s }}">{{ s }}</span></th>{% endfor %}</tr>
+<tr>{% for s, n in r.executive_summary.severity_counts.items() %}<td>{{ n }}</td>{% endfor %}</tr></table>
+{% if r.executive_summary.key_risks %}<h3>Key risks</h3><ul>{% for k in r.executive_summary.key_risks %}<li>{{ k }}</li>{% endfor %}</ul>{% endif %}
+{% if r.executive_summary.ai_narrative %}<div class="advisory"><h3>AI-generated narrative</h3>
+<p class="muted">{{ r.executive_summary.ai_narrative.notice }}</p><p>{{ r.executive_summary.ai_narrative.summary }}</p>
+{% if r.executive_summary.ai_narrative.key_risks %}<ul>{% for k in r.executive_summary.ai_narrative.key_risks %}<li>{{ k }}</li>{% endfor %}</ul>{% endif %}</div>{% endif %}
+<p class="muted">Summary source: {{ r.executive_summary.source }}.</p>
+
+<h2><small>3</small>Assessment Scope</h2>
+<div class="kv">
+  <div>Environment</div><div>{{ r.scope.environment }}</div>
+  <div>Authorized hosts</div><div>{{ r.scope.allowed_hosts | join(", ") }}</div>
+  <div>Path prefixes</div><div>{{ r.scope.allowed_path_prefixes | join(", ") }}</div>
+  <div>Excluded paths</div><div>{{ r.scope.excluded_paths | join(", ") or "none" }}</div>
+  <div>Categories selected</div><div>{{ r.scope.categories_selected | join(", ") }}</div>
+  <div>Rate limit / budget</div><div>{{ r.scope.rate_limit_rps }} req/s &middot; {{ r.scope.requests_used }} of {{ r.scope.request_budget }} requests used</div>
+</div>
+<table><tr><th>Asset</th><th>Type</th><th>Identifier</th><th>Criticality</th></tr>
+{% for a in r.scope.assets %}<tr><td>{{ a.name }}</td><td>{{ a.type }}</td><td>{{ a.identifier }}</td><td>{{ a.criticality }}</td></tr>{% endfor %}</table>
+
+<h2><small>4</small>Authorization Details</h2>
+<div class="kv">
+  <div>Authorization ID</div><div>{{ r.authorization.id }}</div>
+  <div>Responsible</div><div>{{ r.authorization.responsible }}</div>
+  <div>Valid</div><div>{{ r.authorization.valid_from }} &rarr; {{ r.authorization.expires_at }}</div>
+  <div>Record hash (SHA-256)</div><div><code>{{ r.authorization.record_hash }}</code></div>
+  <div>Signature</div><div>{{ "valid" if r.authorization.signature_valid else "INVALID" }}{% if r.authorization.revoked_at %} &middot; revoked {{ r.authorization.revoked_at }}{% endif %}</div>
+</div>
+<p><em>{{ r.authorization.statement }}</em></p>
+
+<h2><small>5</small>Application Architecture</h2>
+<p>{{ r.architecture.routes }} routes, {{ r.architecture.api_operations }} documented API operations and {{ r.architecture.forms }} forms were observed.</p>
+{% if r.architecture.technologies %}<ul>{% for t in r.architecture.technologies %}<li>{{ t }}</li>{% endfor %}</ul>{% endif %}
+{% for s in r.architecture.api_specs %}<p>API specification: {{ s.title }} ({{ s.version }}), {{ s.operations }} operations.</p>{% endfor %}
+
+<h2><small>6</small>Asset Inventory</h2>
+{% if r.asset_inventory %}<table><tr><th>Kind</th><th>Method</th><th>Location</th></tr>
+{% for i in r.asset_inventory[:150] %}<tr><td>{{ i.kind }}</td><td>{{ i.method }}</td><td>{{ i.location }}</td></tr>{% endfor %}</table>
+{% if r.asset_inventory|length > 150 %}<p class="muted">{{ r.asset_inventory|length - 150 }} more items in the JSON report.</p>{% endif %}
+{% else %}<p class="muted">Discovery was not part of this assessment.</p>{% endif %}
+
+<h2><small>7</small>Testing Methodology</h2>
+<p>References: {{ r.methodology.references | join(", ") }}. Planner: {{ r.methodology.planner }}.</p>
+{% if r.methodology.plan_rationale %}<p class="muted">{{ r.methodology.plan_rationale }}</p>{% endif %}
+<table><tr><th>Agent</th><th>Tool</th><th>Category</th><th>Mode</th><th>Status</th><th>Checks passed</th></tr>
+{% for t in r.methodology.tasks %}<tr><td>{{ t.agent }}</td><td>{{ t.tool }}</td><td>{{ t.category }}</td><td>{{ t.mode }}{% if t.requires_approval %} (approval){% endif %}</td><td>{{ t.status }}{% if t.error %}<br><span class="muted">{{ t.error }}</span>{% endif %}</td><td>{{ t.checks_passed }}</td></tr>{% endfor %}</table>
+<table><tr><th>Verification level</th><th>Meaning</th></tr>{% for k, v in r.methodology.verification_levels.items() %}<tr><td><span class="ver ver-{{ k }}">{{ k }}</span></td><td>{{ v }}</td></tr>{% endfor %}</table>
+
+{% macro area(num, title, sec) %}
+<h2><small>{{ num }}</small>{{ title }}</h2>
+{% if not sec.selected %}<p class="cov-not_tested">Not in scope of this assessment - untested.</p>
+{% else %}
+<table><tr><th>Category</th><th>Coverage</th><th>Findings</th><th>Notes</th></tr>
+{% for c in sec.coverage %}<tr><td>{{ c.label }}</td><td class="cov-{{ c.status }}">{{ c.status | replace("_", " ") }}</td><td>{{ c.findings }}</td><td class="muted">{{ c.reasons | join("; ") }}</td></tr>{% endfor %}</table>
+{% for f in sec.findings %}<p><span class="sev sev-{{ f.severity }}">{{ f.severity }}</span> <span class="ver ver-{{ f.verification }}">{{ f.verification }}</span> <a href="#f-{{ f.id }}">{{ f.title }}</a></p>{% endfor %}
+{% endif %}
+{% endmacro %}
+{{ area(8, "Authentication Assessment", r.authentication) }}
+{{ area(9, "Authorization Assessment", r.authorization_assessment) }}
+{{ area(10, "API Security Assessment", r.api_security) }}
+{{ area(11, "Database Security Assessment", r.database_security) }}
+{{ area(12, "Data Exposure Assessment", r.data_exposure) }}
+{{ area(13, "Infrastructure Assessment", r.infrastructure) }}
+
+<h2><small>14</small>Vulnerability Register</h2>
+{% if r.vulnerability_register %}<table><tr><th>Severity</th><th>Title</th><th>CVSS</th><th>Verification</th><th>Confidence</th><th>Status</th></tr>
+{% for v in r.vulnerability_register %}<tr><td><span class="sev sev-{{ v.severity }}">{{ v.severity }}</span></td><td><a href="#f-{{ v.id }}">{{ v.title }}</a><br><span class="muted">{{ v.endpoint }}</span></td><td>{{ v.cvss_score }}</td><td><span class="ver ver-{{ v.verification }}">{{ v.verification }}</span></td><td>{{ v.confidence }}</td><td>{{ v.status }}</td></tr>{% endfor %}</table>
+{% else %}<p>No findings were recorded in the tested areas.</p>{% endif %}
+
+<h2><small>15</small>Verified Evidence</h2>
+{% for f in r.findings %}
+<div class="finding" id="f-{{ f.id }}">
+  <h3><span class="sev sev-{{ f.severity }}">{{ f.severity }}</span> {{ f.title }}</h3>
+  <div class="kv">
+    <div>Verification / confidence</div><div><span class="ver ver-{{ f.verification }}">{{ f.verification }}</span> / {{ f.confidence }}{% if f.exposure_class %} &middot; {{ f.exposure_class | replace("_", " ") }}{% endif %}</div>
+    <div>CVSS v3.1</div><div>{{ f.cvss_score }} <code>{{ f.cvss_vector }}</code></div>
+    <div>Endpoint / component</div><div>{{ f.endpoint }} {{ f.component }}</div>
+    {% if f.affected_endpoints and f.affected_endpoints|length > 1 %}<div>Affected URLs</div><div>{{ f.affected_endpoints|join(", ") }}</div>{% endif %}
+    <div>CWE / references</div><div>{{ f.cwe }} {{ f.references | join(", ") }}</div>
+    {% if f.testing_identity %}<div>Testing identity</div><div>{{ f.testing_identity }}</div>{% endif %}
+    {% if f.expected_permission %}<div>Expected permission</div><div>{{ f.expected_permission }}</div>
+    <div>Observed permission</div><div>{{ f.observed_permission }}</div>{% endif %}
+    <div>Tool</div><div>{{ f.tool }}</div>
+  </div>
+  <p>{{ f.description }}</p>
+  <p><strong>Business impact:</strong> {{ f.business_impact }}</p>
+  {% if f.reproduction %}<p><strong>Reproduction:</strong></p><ol>{% for s in f.reproduction %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+  <p><strong>Remediation:</strong> {{ f.remediation }}</p>
+  {% for e in f.evidence %}<p class="muted">Evidence {{ e.kind }} &middot; SHA-256 <code>{{ e.sha256 }}</code></p><pre>{{ e.preview | tojson(indent=2) | truncate(3000) }}</pre>{% endfor %}
+</div>
+{% endfor %}
+
+<h2><small>16</small>Risk Analysis</h2>
+<p>Highest validated risk score: {{ r.risk_analysis.max_risk }} / 10.</p>
+<table><tr><th>Finding</th><th>Risk</th><th>Business impact</th></tr>{% for t in r.risk_analysis.top_risks %}<tr><td>{{ t.title }}</td><td>{{ t.risk_score }}</td><td>{{ t.business_impact }}</td></tr>{% endfor %}</table>
+
+<h2><small>17</small>Remediation Recommendations</h2>
+{% for x in r.remediation %}<p><span class="sev sev-{{ x.severity }}">{{ x.severity }}</span> <strong>{{ x.title }}</strong><br>{{ x.remediation }}</p>{% else %}<p>No remediation required in tested areas.</p>{% endfor %}
+
+<h2><small>18</small>Retest Results</h2>
+{% if r.retest %}<table><tr><th>Finding</th><th>Result</th></tr>{% for t in r.retest %}<tr><td>{{ t.title }}</td><td>{{ t.result | replace("_", " ") }}</td></tr>{% endfor %}</table>
+{% else %}<p class="muted">This assessment is not a retest.</p>{% endif %}
+
+<h2><small>19</small>Limitations</h2>
+<table><tr><th>Category</th><th>Coverage</th></tr>{% for c in r.coverage %}<tr><td>{{ c.label }}</td><td class="cov-{{ c.status }}">{{ c.status | replace("_", " ") }}</td></tr>{% endfor %}</table>
+<ul>{% for l in r.limitations %}<li>{{ l }}</li>{% endfor %}</ul>
+
+<h2><small>20</small>Final Security Posture</h2>
+<p class="posture">{{ r.posture.rating }}</p>
+<p>{{ r.posture.statement }} (based on validated and confirmed findings in tested areas only).</p>
+</main></body></html>
