@@ -367,3 +367,123 @@ class Assessment(IdMixin, TimestampMixin, Base):
     started_at: Mapped[datetime | None] = mapped_column(nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(nullable=True)
     status_detail: Mapped[str] = mapped_column(String(1000), default="")
+
+
+class AgentRun(IdMixin, TimestampMixin, Base):
+    __tablename__ = "agent_runs"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"), index=True)
+    agent: Mapped[str] = mapped_column(String(60), default="chief")
+    status: Mapped[str] = mapped_column(String(30), default="running")
+    llm_provider: Mapped[str] = mapped_column(String(40), default="none")
+    phase: Mapped[str] = mapped_column(String(40), default="plan")
+    state: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    plan_rationale: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime] = mapped_column(default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+
+class AgentTask(IdMixin, TimestampMixin, Base):
+    __tablename__ = "agent_tasks"
+    __table_args__ = (Index("ix_agent_tasks_assessment_status", "assessment_id", "status"),)
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"))
+    agent_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True)
+    catalog_key: Mapped[str] = mapped_column(String(200))
+    agent: Mapped[str] = mapped_column(String(60))
+    tool: Mapped[str] = mapped_column(String(60))
+    category: Mapped[str] = mapped_column(String(60))
+    mode: Mapped[str] = mapped_column(String(20), default="passive")
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("assets.id"), nullable=True)
+    target: Mapped[str] = mapped_column(String(1000))
+    params: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+    rationale: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[TaskStatus] = mapped_column(_enum(TaskStatus), default=TaskStatus.proposed)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
+    policy_decision: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    result_summary: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    started_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class ScanRun(IdMixin, TimestampMixin, Base):
+    __tablename__ = "scan_runs"
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"), index=True)
+    agent_task_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("agent_tasks.id"), nullable=True)
+    tool_name: Mapped[str] = mapped_column(String(60))
+    tool_version: Mapped[str] = mapped_column(String(60), default="")
+    status: Mapped[str] = mapped_column(String(30), default="queued")
+    started_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_count: Mapped[int] = mapped_column(Integer, default=0)
+    raw_output_key: Mapped[str] = mapped_column(String(500), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    worker_id: Mapped[str] = mapped_column(String(120), default="")
+    stats: Mapped[dict[str, Any]] = mapped_column(default=dict)
+
+
+class AttackSurfaceItem(IdMixin, Base):
+    __tablename__ = "attack_surface_items"
+    __table_args__ = (UniqueConstraint("asset_id", "kind", "method", "location"),)
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    asset_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("assessments.id"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(40))  # route, api_operation, technology, form, api_spec
+    method: Mapped[str] = mapped_column(String(10), default="")
+    location: Mapped[str] = mapped_column(String(1000))
+    details: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    first_seen: Mapped[datetime] = mapped_column(default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+# ---------------------------------------------------------------- findings & evidence
+class Finding(IdMixin, TimestampMixin, Base):
+    __tablename__ = "findings"
+    __table_args__ = (
+        UniqueConstraint("project_id", "fingerprint"),
+        Index("ix_findings_org_severity", "org_id", "severity"),
+        Index("ix_findings_org_status", "org_id", "status"),
+    )
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id"), index=True)
+    last_assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id"))
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("assets.id"), nullable=True)
+    scan_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("scan_runs.id"), nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    type_key: Mapped[str] = mapped_column(String(80))
+    title: Mapped[str] = mapped_column(String(300))
+    category: Mapped[str] = mapped_column(String(60))
+    description: Mapped[str] = mapped_column(Text, default="")
+    endpoint: Mapped[str] = mapped_column(String(1000), default="")
+    component: Mapped[str] = mapped_column(String(300), default="")
+    cwe: Mapped[str] = mapped_column(String(20), default="")
+    references: Mapped[list[Any]] = mapped_column(default=list)
+    severity: Mapped[Severity] = mapped_column(_enum(Severity))
+    cvss_vector: Mapped[str] = mapped_column(String(100), default="")
+    cvss_score: Mapped[float] = mapped_column(Float, default=0.0)
+    business_impact: Mapped[str] = mapped_column(Text, default="")
+    risk_score: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence: Mapped[Confidence] = mapped_column(_enum(Confidence))
+    verification: Mapped[FindingVerification] = mapped_column(_enum(FindingVerification))
+    exposure_class: Mapped[ExposureClass | None] = mapped_column(_enum(ExposureClass), nullable=True)
+    status: Mapped[FindingStatus] = mapped_column(_enum(FindingStatus), default=FindingStatus.open)
+    testing_identity: Mapped[str] = mapped_column(String(200), default="")
+    expected_permission: Mapped[str] = mapped_column(String(300), default="")
+    observed_permission: Mapped[str] = mapped_column(String(300), default="")
+    reproduction: Mapped[list[Any]] = mapped_column(default=list)
+    remediation: Mapped[str] = mapped_column(Text, default="")
+    tool_name: Mapped[str] = mapped_column(String(60), default="")
+    tool_version: Mapped[str] = mapped_column(String(60), default="")
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    affected_endpoints: Mapped[list[Any]] = mapped_column(default=list)
+    first_seen: Mapped[datetime] = mapped_column(default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(default=utcnow)
+    retest_result: Mapped[str] = mapped_column(String(40), default="")
+    retested_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    history: Mapped[list[Any]] = mapped_column(default=list)
