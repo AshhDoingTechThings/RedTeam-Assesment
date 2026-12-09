@@ -131,3 +131,50 @@ class AnthropicProvider:
             log.info("LLM declined planning request; using deterministic planner")
             return None
         return next((b.text for b in resp.content if b.type == "text"), None)
+
+
+class LLMGateway:
+    def __init__(self, provider: LLMProvider | None = None):
+        if provider is None:
+            s = get_settings()
+            provider = AnthropicProvider(s.llm_model) if s.llm_provider == "anthropic" else NoLLM()
+        self.provider = provider
+
+    @property
+    def name(self) -> str:
+        return self.provider.name
+
+    def _call(self, model: type[BaseModel], user: str, max_tokens: int = 16000) -> BaseModel | None:
+        raw = self.provider.complete_json(system=SYSTEM_PROMPT, user=user, schema=_schema(model),
+                                          max_tokens=max_tokens)
+        if not raw:
+            return None
+        try:
+            return model.model_validate(json.loads(raw))
+        except (ValueError, ValidationError) as exc:
+            log.warning("LLM output rejected by schema validation: %s", type(exc).__name__)
+            return None
+
+    def review_plan(self, *, objective: str, candidates: list[dict[str, Any]],
+                    surface_summary: str) -> PlanReview | None:
+        user = (
+            f"Assessment objective (written by the customer): {objective[:1000]}\n\n"
+            f"Candidate tasks (JSON):\n{json.dumps(candidates, indent=1)[:20000]}\n\n"
+            f"Discovered attack surface:\n{untrusted(surface_summary)}\n\n"
+            "Return a priority (1-100, higher runs first) and a short reason for each catalog_key you keep, "
+            "and list catalog_keys you recommend skipping with a reason."
+        )
+        out = self._call(PlanReview, user)
+        return out if isinstance(out, PlanReview) else None
+
+    def summarize(self, *, assessment_name: str, stats: dict[str, Any],
+                  findings: list[dict[str, Any]], coverage: list[dict[str, Any]]) -> ExecutiveSummary | None:
+        user = (
+            f"Write an executive summary for the security assessment '{assessment_name[:200]}'. Use only the "
+            "structured results below; do not claim anything they do not show; distinguish confirmed from "
+            "suspected issues and mention untested areas.\n"
+            f"Statistics: {json.dumps(stats)}\nFindings: {json.dumps(findings[:60])[:15000]}\n"
+            f"Coverage: {json.dumps(coverage)[:5000]}"
+        )
+        out = self._call(ExecutiveSummary, user)
+        return out if isinstance(out, ExecutiveSummary) else None
