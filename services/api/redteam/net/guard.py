@@ -99,3 +99,44 @@ def check_ip(ip_str: str, private_cidrs: Iterable[str] = ()) -> None:
     if get_settings().allow_private_targets_globally and reason in ("private address", "loopback address"):
         return
     raise BlockedDestination(f"{ip_str} is a {reason} and is not covered by an approved private integration")
+
+
+def resolve_host(hostname: str) -> list[str]:
+    hostname = hostname.strip().rstrip(".").lower()
+    try:
+        return [str(ipaddress.ip_address(hostname))]
+    except ValueError:
+        pass
+    settings = get_settings()
+    addrs: list[str] = []
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return ["127.0.0.1"]
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = settings.dns_timeout_seconds
+    for rtype in ("A", "AAAA"):
+        try:
+            answer = resolver.resolve(hostname, rtype)
+            addrs.extend(r.to_text() for r in answer)
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            continue
+        except (dns.exception.DNSException, OSError):
+            continue
+    if not addrs:
+        # Fall back to the system resolver (e.g. /etc/hosts entries for lab targets).
+        try:
+            infos = socket.getaddrinfo(hostname, None)
+            addrs = sorted({i[4][0] for i in infos})
+        except socket.gaierror as exc:
+            raise BlockedDestination(f"cannot resolve {hostname}: {exc}") from exc
+    return addrs
+
+
+def resolve_and_check(hostname: str, private_cidrs: Iterable[str] = ()) -> ResolvedTarget:
+    host = hostname.strip().rstrip(".").lower()
+    if host in METADATA_HOSTNAMES:
+        raise BlockedDestination(f"{host} is a cloud metadata hostname")
+    addresses = resolve_host(host)
+    cidrs = list(private_cidrs)
+    for a in addresses:
+        check_ip(a, cidrs)  # every address must pass, otherwise a round-robin record could smuggle one in
+    return ResolvedTarget(hostname=host, addresses=tuple(addresses))
