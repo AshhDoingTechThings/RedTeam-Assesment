@@ -174,3 +174,69 @@ class DatabaseSecurityAgent(Agent):
         return [self._p("rt-db-audit", "db.config_audit", a, 70, "Read-only catalog audit via owner connection.",
                         {k: a["attributes"][k] for k in ("schemas", "tenant_columns") if a["attributes"].get(k)})
                 for a in self._assets(ctx, ("database",)) if a["id"] in ctx.db_credentials]
+
+
+class DataExposureAgent(Agent):
+    key, name = "exposure", "Data Exposure Agent"
+    description = "Creates synthetic canary records, verifies they stay inside their permission boundary, cleans up."
+    categories = ("data.exposure",)
+
+    def propose(self, ctx: PlanningContext) -> list[TaskProposal]:
+        if "data.exposure" not in ctx.categories:
+            return []
+        out = []
+        for a in self._assets(ctx, WEB):
+            canaries = [c for c in ctx.canaries.get(a["id"], []) if c.get("create_request")]
+            if canaries:
+                out.append(self._p("rt-access-control", "data.exposure", a, 78,
+                                   f"Verify synthetic data exposure for {len(canaries)} canary record types.",
+                                   {"canaries": canaries}))
+        return out
+
+
+class CloudSecurityAgent(Agent):
+    key, name = "cloud", "Cloud Security Agent"
+    description = "Reviews storage exposure, IAM hygiene and network rules via read-only roles."
+    categories = ("cloud.config_audit",)
+
+    def propose(self, ctx: PlanningContext) -> list[TaskProposal]:
+        if "cloud.config_audit" not in ctx.categories:
+            return []
+        return [self._p("rt-cloud-aws", "cloud.config_audit", a, 70, "Read-only AWS configuration review.")
+                for a in self._assets(ctx, ("cloud_account",)) if a["id"] in ctx.cloud_credentials]
+
+
+class CodeSecurityAgent(Agent):
+    key, name = "code", "Code & Supply Chain Agent"
+    description = "Runs SAST, secret scanning and dependency scanning on authorized repositories."
+    categories = ("code.sast", "code.secrets", "code.dependencies")
+
+    def propose(self, ctx: PlanningContext) -> list[TaskProposal]:
+        out = []
+        for a in self._assets(ctx, ("repository",)):
+            if "code.secrets" in ctx.categories:
+                out.append(self._p("gitleaks", "code.secrets", a, 70, "Committed secrets are immediately exploitable."))
+            if "code.sast" in ctx.categories:
+                out.append(self._p("semgrep", "code.sast", a, 60, "Static analysis for injection and auth flaws.",
+                                   {"rulesets": a["attributes"]["rulesets"]} if a["attributes"].get("rulesets")
+                                   else {}))
+            if "code.dependencies" in ctx.categories:
+                out.append(self._p("trivy", "code.dependencies", a, 55, "Known-vulnerable dependencies and IaC."))
+        return out
+
+
+class EvidenceVerificationAgent(Agent):
+    key, name = "verification", "Evidence Verification Agent"
+    description = ("Validates and de-duplicates findings, enforces evidence requirements for validated/confirmed "
+                   "status, assigns confidence and records coverage.")
+
+
+class RemediationAgent(Agent):
+    key, name = "remediation", "Remediation Agent"
+    description = "Explains root causes, creates remediation tasks and verifies fixes through retests."
+
+
+SPECIALISTS: list[Agent] = [ReconnaissanceAgent(), WebSecurityAgent(), AuthenticationAgent(), AuthorizationAgent(),
+                            ApiSecurityAgent(), DatabaseSecurityAgent(), DataExposureAgent(), CloudSecurityAgent(),
+                            CodeSecurityAgent()]
+ALL_AGENTS: list[Agent] = [*SPECIALISTS, EvidenceVerificationAgent(), RemediationAgent()]
