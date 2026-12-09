@@ -124,3 +124,53 @@ class AuthenticationAgent(Agent):
                                         "logout_method": attrs.get("logout_method", "POST"),
                                         "identity_id": ident["id"]}))
         return out
+
+
+class AuthorizationAgent(Agent):
+    key, name = "authz", "Authorization Agent"
+    description = "Tests object- and function-level permissions with owner-registered canary resources."
+    categories = ("authz.access_control",)
+
+    def propose(self, ctx: PlanningContext) -> list[TaskProposal]:
+        if "authz.access_control" not in ctx.categories:
+            return []
+        out = []
+        for a in self._assets(ctx, WEB):
+            canaries = [c for c in ctx.canaries.get(a["id"], []) if c.get("resource_url")]
+            if canaries:
+                out.append(self._p("rt-access-control", "authz.access_control", a, 80,
+                                   f"Verify {len(canaries)} canary permission boundaries across "
+                                   f"{len(ctx.identities)} identities (highest business impact class).",
+                                   {"canaries": canaries}))
+        return out
+
+
+class ApiSecurityAgent(Agent):
+    key, name = "api", "API Security Agent"
+    description = "Inventories documented API operations, verifies authentication enforcement, data exposure."
+    categories = ("api.security",)
+
+    def propose(self, ctx: PlanningContext) -> list[TaskProposal]:
+        if "api.security" not in ctx.categories or ctx.phase != "assessment":
+            return []
+        out = []
+        for a in self._assets(ctx, WEB):
+            ops = ctx.api_operations.get(a["id"], [])
+            if ops:
+                out.append(self._p("rt-api-security", "api.security", a, 75,
+                                   f"{len(ops)} documented operations discovered; verify declared auth is enforced.",
+                                   {"operations": ops}))
+        return out
+
+
+class DatabaseSecurityAgent(Agent):
+    key, name = "database", "Database Security Agent"
+    description = "Audits database roles, privileges, RLS, TLS and auth settings through authorized connections."
+    categories = ("db.config_audit",)
+
+    def propose(self, ctx: PlanningContext) -> list[TaskProposal]:
+        if "db.config_audit" not in ctx.categories:
+            return []
+        return [self._p("rt-db-audit", "db.config_audit", a, 70, "Read-only catalog audit via owner connection.",
+                        {k: a["attributes"][k] for k in ("schemas", "tenant_columns") if a["attributes"].get(k)})
+                for a in self._assets(ctx, ("database",)) if a["id"] in ctx.db_credentials]
