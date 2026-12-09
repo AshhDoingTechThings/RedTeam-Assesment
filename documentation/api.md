@@ -78,3 +78,33 @@ Scope policy body:
   "valid_days": 7
 }
 ```
+
+## Assessments
+
+| Method | Path | Permission | Notes |
+|---|---|---|---|
+| GET / POST | `/orgs/{org_id}/assessments` | `assessment:read` / `assessment:launch` | Body `{authorization_id, name, objective, categories, identity_ids}`. Categories must be within the authorization. |
+| GET | `/orgs/{org_id}/assessments/{id}` | `assessment:read` | Status, tasks, coverage, summary, budget used |
+| GET | `/orgs/{org_id}/assessments/{id}/activity` | `assessment:read` | Audit-derived live activity |
+| POST | `/orgs/{org_id}/assessments/{id}/cancel` | `assessment:launch` | Emergency stop |
+| POST | `/orgs/{org_id}/assessments/{id}/retest` | `assessment:launch` | Re-runs checks for open findings. A finding moves to `fixed` only when a retest no longer reproduces it. |
+| GET | `/orgs/{org_id}/approvals` | `assessment:read` | |
+| POST | `/orgs/{org_id}/approvals/{id}/decision` | `assessment:approve` | `{approve, comment}` |
+
+Assessment statuses: `queued`, `running`, `awaiting_approval`, `paused`, `completed`, `failed`, `cancelled`.
+
+## Findings, evidence, reports
+
+| Method | Path | Permission | Notes |
+|---|---|---|---|
+| GET | `/orgs/{org_id}/findings` | `finding:read` | Filters: `project_id`, `assessment_id`, `category`, `category_prefix`, `severity`, `status`, `verification` |
+| GET / PATCH | `/orgs/{org_id}/findings/{id}` | `finding:read` / `finding:write` | `{status: open\|in_remediation\|accepted_risk\|false_positive, comment}`. `fixed` cannot be set by hand. |
+| GET | `/orgs/{org_id}/evidence` | `evidence:read` | |
+| GET | `/orgs/{org_id}/evidence/{id}/content` | `evidence:read` | Decrypted, redacted content, served as an attachment with `X-Evidence-SHA256`. Every view is audited. |
+| GET | `/orgs/{org_id}/evidence/{id}/verify` | `evidence:read` | Recomputes SHA-256 against the stored digest |
+| GET | `/orgs/{org_id}/attack-surface` | `asset:read` | |
+| GET | `/orgs/{org_id}/attack-graph` | `finding:read` | Nodes and edges built from open findings. Impact nodes appear only for validated or confirmed findings. |
+| GET / PATCH | `/orgs/{org_id}/remediation[/{id}]` | `finding:read` / `remediation:write` | `{status, assignee_id, due_date}` |
+| GET | `/orgs/{org_id}/reports` | `report:read` | |
+| POST | `/orgs/{org_id}/assessments/{id}/reports` | `report:generate` | `{format: pdf\|html\|json}` |
+| GET | `/orgs/{org_id}/reports/{id}/download` | `report:read` | Served as an attachment with `X-Report-SHA256`. HTML reports carry a `default-src 'none'` CSP. Downloads are audited. |
