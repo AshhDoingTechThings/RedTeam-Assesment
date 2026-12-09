@@ -238,3 +238,55 @@ export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: { key:
     </div>
   );
 }
+
+export function Modal({ open, onClose, title, children, wide }: {
+  open: boolean; onClose: () => void; title: string; children: React.ReactNode; wide?: boolean;
+}) {
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [open, onClose]);
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-6" onMouseDown={onClose}>
+      <div role="dialog" aria-modal="true" aria-label={title} onMouseDown={(e) => e.stopPropagation()}
+        className={cn("mt-10 w-full rounded-lg border border-line-strong bg-panel shadow-2xl", wide ? "max-w-3xl" : "max-w-lg")}>
+        <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
+          <h2 className="text-[13px] font-semibold">{title}</h2>
+          <button onClick={onClose} className="text-ink-3 hover:text-ink" aria-label="Close"><X className="h-4 w-4" /></button>
+        </div>
+        <div className="p-4">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+export function KV({ items }: { items: [string, React.ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-[140px_1fr] gap-x-3 gap-y-1.5 text-[12.5px]">
+      {items.map(([k, v]) => (
+        <div key={k} className="contents">
+          <dt className="text-ink-3">{k}</dt>
+          <dd className="min-w-0 break-words text-ink-2">{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function Mono({ children, className }: { children: React.ReactNode; className?: string }) {
+  return <span className={cn("mono text-[11.5px] text-ink-2", className)}>{children}</span>;
+}
+
+export const fmtDate = (s?: string | null) => (s ? new Date(s).toLocaleString() : "—");
+export const fmtAgo = (s?: string | null) => {
+  if (!s) return "—";
+  const d = (Date.now() - new Date(s).getTime()) / 1000;
+  if (d < 60) return `${Math.max(0, Math.floor(d))}s ago`;
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return `${Math.floor(d / 86400)}d ago`;
+};
+export const fmtBytes = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
