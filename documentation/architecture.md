@@ -53,3 +53,34 @@ Execution modes (`RT_EXECUTION_MODE`):
 | `services/` | Ownership verification, authorizations, assessment lifecycle, monitoring, RBAC seed |
 | `workers/` | Celery app, queues, scanner job execution |
 | `lab/vulnerable_app.py` | A deliberately vulnerable local target that runs on loopback only. Used for tests and demos. |
+
+## Assessment flow
+
+1. **Register the target** (asset) inside a project.
+2. **Verify ownership** with a DNS TXT record (`_redteam-verification.<host>`), an HTTP file (`/.well-known/redteam-verification.txt`), or a documented authorization that an approver accepts.
+3. **Scope policy**: allowed hosts, ports, path prefixes, exclusions, categories, maximum mode, request budget and rate. For private address ranges, an approved `private_network` integration is also required.
+4. **Authorization record**: signed and immutable (a database trigger enforces this). It snapshots the scope, has a validity window, and can be revoked exactly once.
+5. **Launch**. The LangGraph orchestrator runs:
+
+```
+plan ─▶ policy_gate ─▶ dispatch ─▶ (after recon) replan ─▶ dispatch ─▶ verify ─▶ remediate ─▶ finalize
+            │                                                     ▲
+            └─ intrusive task ─▶ awaiting_approval ─▶ (human decision) ┘
+```
+
+   - **plan**: the Chief agent builds a deterministic plan from the selected categories and asset type. If an LLM is configured, it can only reorder or drop tasks and add a rationale. Its output is validated against the deterministic plan, so it cannot add tools, targets or categories.
+   - **policy_gate**: `policy.evaluate()` checks scope, category, mode, tool availability and target type. Intrusive tasks need human approval.
+   - **dispatch**: builds signed envelopes, runs adapters (inline or on the scanner queue), and ingests results through the evidence gate.
+   - **verify**: builds coverage per category: `tested_findings`, `tested_passed`, `not_tested` (with the reason), `failed`.
+   - **remediate**: creates remediation tasks for the distinct open findings.
+   - **finalize**: the executive summary of record is deterministic. An optional LLM narrative is vetted for credential leakage and attached as advisory.
+6. **Monitor**: live activity is read from the audit trail. The emergency stop cancels through `ControlChannel`.
+7. **Review findings**. Each finding has a verification level (`confirmed`, `validated`, `suspected`, `unverified`) and an exposure class.
+8. **Report**: PDF, HTML or JSON with integrity hashes. Untested areas are listed separately from passed areas.
+
+## Findings and evidence
+
+- **Evidence gate**: a finding can only claim `confirmed` or `validated` if it carries evidence. Otherwise it is downgraded to `suspected` or `unverified`. Adapters cannot upgrade a finding afterwards, and neither can an LLM.
+- **Confirmed data exposure** is proven only with **canary resources**: synthetic records the customer plants, identified by a marker. An exposure is `confirmed` only when the canary marker is returned to an identity that must not see it. The platform never extracts unrelated data.
+- **Deduplication**: the fingerprint is `(project, finding type, asset, endpoint, dedupe key)`. Site-wide weaknesses such as headers, CORS and cookies use `dedupe_scope="origin"`: one finding per `scheme://host:port`, with the affected URLs listed in `affected_endpoints`.
+- **Evidence objects** are redacted (credentials, tokens, cookies, personal data), encrypted with AES-256-GCM, and stored with their SHA-256 digest. Every view is audited. Anyone with `evidence:read` can check integrity.
