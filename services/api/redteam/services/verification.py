@@ -66,3 +66,78 @@ def start_verification(db: Session, asset: Asset, method: VerificationMethod, us
     asset.verification_status = VerificationStatus.pending
     db.flush()
     return v
+
+
+def instructions(v: DomainVerification, asset: Asset) -> dict[str, str]:
+    host, port, scheme = asset_host(asset)
+    if v.method == VerificationMethod.dns_txt:
+        return {"type": "TXT", "name": f"{DNS_PREFIX}.{host}", "value": f"redteam-verification={v.token}"}
+    if v.method == VerificationMethod.http_file:
+        netloc = host + (f":{port}" if port else "")
+        return {"url": f"{scheme}://{netloc}{WELL_KNOWN_PATH}", "content": v.token}
+    return {"document_reference": v.document_reference}
+
+
+def _check_dns(v: DomainVerification) -> tuple[bool, str]:
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = get_settings().dns_timeout_seconds
+    try:
+        answers = resolver.resolve(f"{DNS_PREFIX}.{v.hostname}", "TXT")
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return False, "TXT record not found"
+    except dns.exception.DNSException as exc:
+        return False, f"DNS lookup failed: {type(exc).__name__}"
+    expected = f"redteam-verification={v.token}"
+    for r in answers:
+        if expected in b"".join(r.strings).decode(errors="ignore"):
+            return True, ""
+    return False, "TXT record present but token does not match"
+
+
+def _check_file(db: Session, v: DomainVerification, asset: Asset) -> tuple[bool, str]:
+    host, port, scheme = asset_host(asset)
+    cidrs = private_cidrs_for(db, asset)
+    now = datetime.now(UTC)
+    snapshot = ScopeSnapshot(
+        authorization_id="verification", org_id=str(asset.org_id), project_id=str(asset.project_id),
+        environment="verification", assets=(), allowed_hosts=(host,),
+        allowed_ports=(port,) if port else (), allowed_path_prefixes=("/.well-known/",), excluded_paths=(),
+        allowed_categories=(), max_requests_per_second=1, max_concurrency=1, max_requests_total=5,
+        allow_private_network=bool(cidrs), private_cidrs=tuple(cidrs), valid_from=now.isoformat(),
+        expires_at=(now + timedelta(minutes=5)).isoformat())
+    netloc = host + (f":{port}" if port else "")
+    url = f"{scheme}://{netloc}{WELL_KNOWN_PATH}"
+    try:
+        with ScopedHttpClient(ScopeGuard(snapshot), budget=RequestBudget(5), rate=RateController(1, 1),
+                              cancel_check=lambda: False, timeout=10, max_body_bytes=4096, max_retries=1) as http:
+            ex = http.get(url, follow_redirects=True, max_redirects=2)
+    except ScopeViolation as exc:
+        return False, exc.reason
+    except Exception as exc:
+        return False, f"could not fetch verification file: {type(exc).__name__}"
+    if ex.status != 200:
+        return False, f"verification file returned HTTP {ex.status}"
+    if ex.text.strip() != v.token:
+        return False, "verification file content does not match the token"
+    return True, ""
+
+
+def check_verification(db: Session, v: DomainVerification, asset: Asset, approver_ok: bool = False) -> bool:
+    v.attempts += 1
+    v.last_checked_at = utcnow()
+    if v.method == VerificationMethod.dns_txt:
+        ok, reason = _check_dns(v)
+    elif v.method == VerificationMethod.http_file:
+        ok, reason = _check_file(db, v, asset)
+    else:
+        ok, reason = (approver_ok, "" if approver_ok else "requires approval by an organization administrator")
+    if ok:
+        v.status = VerificationStatus.verified
+        v.verified_at = utcnow()
+        v.failure_reason = ""
+        asset.verification_status = VerificationStatus.verified
+        asset.verified_at = v.verified_at
+    else:
+        v.status = VerificationStatus.failed if v.attempts >= 20 else VerificationStatus.pending
+        v.failure_reason = reason[:500]
+    return ok
