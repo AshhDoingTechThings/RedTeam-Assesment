@@ -169,3 +169,42 @@ class DiscoveryEngine(ToolAdapter):
         if out_of_scope:
             result.notes.append(f"{len(out_of_scope)} out-of-scope links were recorded but not requested")
         return result
+
+
+def _parse_spec(ex: HttpExchange) -> dict | None:
+    if ex.status != 200 or not ex.body:
+        return None
+    try:
+        data = json.loads(ex.body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if isinstance(data, dict) and ("openapi" in data or "swagger" in data) and isinstance(data.get("paths"), dict):
+        return data
+    return None
+
+
+def _spec_operations(spec: dict) -> list[dict]:
+    ops = []
+    global_sec = spec.get("security")
+    servers = spec.get("servers") or []
+    base_path = ""
+    if servers and isinstance(servers[0], dict):
+        base_path = urlsplit(str(servers[0].get("url", ""))).path.rstrip("/")
+    elif spec.get("basePath"):
+        base_path = str(spec["basePath"]).rstrip("/")
+    for path, item in list(spec.get("paths", {}).items())[:500]:
+        if not isinstance(item, dict):
+            continue
+        for method, op in item.items():
+            if method.lower() not in ("get", "post", "put", "patch", "delete", "head", "options"):
+                continue
+            op = op if isinstance(op, dict) else {}
+            security = op.get("security", global_sec)
+            requires_auth = bool(security) and any(bool(s) for s in security)
+            params = [p.get("name") for p in op.get("parameters", []) + item.get("parameters", [])
+                      if isinstance(p, dict) and p.get("in") == "path"]
+            ops.append({"path": base_path + path, "method": method.upper(), "requires_auth": requires_auth,
+                        "security_declared": security is not None, "path_params": params,
+                        "operation_id": str(op.get("operationId", ""))[:120],
+                        "summary": str(op.get("summary", ""))[:200]})
+    return ops
