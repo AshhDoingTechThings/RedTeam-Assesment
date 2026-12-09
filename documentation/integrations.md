@@ -129,3 +129,31 @@ External tools open their own connections, so `ScopedHttpClient` does not cover 
   - Every browser request is intercepted.
   - Anything the scope guard does not allow (third-party, internal) is aborted.
 - **Health**: imports Playwright and reports its version.
+
+## Platform integrations
+
+Create these under **Integrations** (`POST /orgs/{id}/integrations`).
+
+| Kind | Purpose | Secret | Approval |
+|---|---|---|---|
+| `private_network` | Lets scope policies include listed private CIDRs (internal staging) | — | Org owner only. Requests from anyone else stay `pending_approval`. |
+| `postgres_audit` | DSN for `rt-db-audit`. Use a dedicated read-only role. | DSN (vault) | — |
+| `aws` | Credentials for `rt-cloud-aws` (SecurityAudit role) | JSON key pair (vault) | — |
+| `test_account_provisioner` | Records how test identities are provisioned (`provision_url`) | optional API key | — |
+
+Secrets are encrypted in the vault and never returned by the API. They are released only to the adapter that needs them, inside an envelope sealed with `RT_SCANNER_KEY`.
+
+## Writing a new adapter
+
+1. Subclass `ToolAdapter` (or `CliAdapter` for a binary) in `integrations/native` or `integrations/external`.
+2. Declare `ToolMetadata`:
+   - name, display name
+   - categories (must exist in `policy/catalog.py`)
+   - target types, modes, timeout, `ResourceLimits`
+   - documentation, install hint
+3. Implement `health_check()` so it never raises, and `run(request, ctx) -> ToolResult`.
+   - Use `ctx.http()` for HTTP (scope, SSRF, budget, rate and cancel come with it).
+   - For a CLI, use `self.execute(argv, ...)`.
+   - Check `ctx.cancel_check()` inside loops.
+4. Return `NormalizedFinding`s. Claim `validated` or `confirmed` only with an `EvidenceItem`; the evidence gate downgrades anything else. Set `dedupe_scope="origin"` for site-wide configuration issues. Report `checks_passed` and `checks_not_run` honestly; they drive coverage.
+5. Register the adapter in `integrations/registry.py`, add a parser test with representative output, and add the binary to the scanner image with a pinned version and checksum verification.
