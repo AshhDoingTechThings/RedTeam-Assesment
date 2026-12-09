@@ -57,3 +57,71 @@ def parse_semgrep(raw: bytes, root: str, asset_id: str | None) -> tuple[list[Nor
             remediation=str(meta.get("fix") or "") or None, dedupe_key=f"{r.get('check_id')}:{path}:{line}"))
     errors = [str(e.get("message", ""))[:200] for e in data.get("errors", [])[:20]]
     return findings, errors
+
+
+class SemgrepAdapter(CliAdapter):
+    binary = "semgrep"
+    metadata = ToolMetadata(
+        name="semgrep", display_name="Semgrep", categories=("code.sast",), target_types=("repository",),
+        modes=(Mode.passive,), timeout_seconds=1200, builtin=False, output_format="json",
+        limits=ResourceLimits(cpu_seconds=1200, memory_mb=4096),
+        documentation="Runs `semgrep scan --json --metrics=off` with the configured rulesets "
+                      "(default: p/owasp-top-ten, p/secrets). Matched source lines are not copied into evidence.",
+        install_hint="pip install semgrep (pinned in infrastructure/docker/scanner.Dockerfile).",
+    )
+
+    def scan(self, request: ToolRequest, ctx: ToolContext) -> ToolResult:
+        configs = request.params.get("rulesets", ["p/owasp-top-ten"])
+        with RepositoryStage(request, ctx) as path:
+            argv = [self.binary, "scan", "--json", "--metrics=off", "--disable-version-check", "--timeout", "30"]
+            for c in configs:
+                argv += ["--config", str(c)]
+            argv.append(path)
+            res = self.execute(argv, request, ctx, env={"SEMGREP_SEND_METRICS": "off"})
+            if res.exit_code not in (0, 1):
+                return ToolResult(status="failed", error=res.stderr.decode(errors="replace")[:500],
+                                  raw_output=res.stdout)
+            findings, errors = parse_semgrep(res.stdout, path, request.asset.get("id"))
+        return ToolResult(findings=findings, notes=errors, raw_output=res.stdout,
+                          stats={"results": len(findings), "duration_s": round(res.duration_s, 1)})
+
+
+# ---------------------------------------------------------------- Trivy
+def parse_trivy(raw: bytes, asset_id: str | None) -> list[NormalizedFinding]:
+    data = json.loads(raw or b"{}")
+    out: list[NormalizedFinding] = []
+    for res in data.get("Results", []) or []:
+        target = res.get("Target", "")
+        for v in res.get("Vulnerabilities", []) or []:
+            vector = None
+            for src in (v.get("CVSS") or {}).values():
+                if isinstance(src, dict) and str(src.get("V3Vector", "")).startswith("CVSS:3"):
+                    vector = src["V3Vector"]
+                    break
+            fixed = v.get("FixedVersion") or ""
+            out.append(NormalizedFinding(
+                type_key="vulnerable_dependency",
+                title=f"{v.get('VulnerabilityID')} in {v.get('PkgName')} {v.get('InstalledVersion')}",
+                category="code.dependencies", asset_id=asset_id, endpoint=target, component=str(v.get("PkgName")),
+                description=str(v.get("Title") or v.get("Description") or "")[:1500], verification="validated",
+                confidence="high", severity=SEV_MAP.get(str(v.get("Severity", "")).upper(), "low"),
+                cvss_vector=vector, cwe=(v.get("CweIDs") or [None])[0],
+                references=[u for u in [v.get("PrimaryURL")] if u],
+                remediation=(f"Upgrade {v.get('PkgName')} to {fixed} or later." if fixed else
+                             "No fixed version published; evaluate mitigations or replace the component."),
+                evidence=[EvidenceItem("tool_output", {"id": v.get("VulnerabilityID"), "package": v.get("PkgName"),
+                                                       "installed": v.get("InstalledVersion"), "fixed": fixed,
+                                                       "target": target})],
+                reproduction=[f"trivy fs {target}"], dedupe_key=f"{v.get('VulnerabilityID')}:{v.get('PkgName')}:{target}"))
+        for m in res.get("Misconfigurations", []) or []:
+            if m.get("Status") == "PASS":
+                continue
+            out.append(NormalizedFinding(
+                type_key="iac_misconfiguration", title=f"{m.get('ID')}: {m.get('Title')}",
+                category="code.dependencies", asset_id=asset_id, endpoint=target, component=target,
+                description=str(m.get("Message") or m.get("Description") or "")[:1500], verification="validated",
+                confidence="medium", severity=SEV_MAP.get(str(m.get("Severity", "")).upper(), "low"),
+                references=[u for u in [m.get("PrimaryURL")] if u], remediation=m.get("Resolution") or None,
+                evidence=[EvidenceItem("tool_output", {"id": m.get("ID"), "target": target})],
+                reproduction=[f"trivy config {target}"], dedupe_key=f"{m.get('ID')}:{target}"))
+    return out
