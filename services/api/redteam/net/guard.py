@@ -48,3 +48,54 @@ class ResolvedTarget:
     @property
     def pinned(self) -> str:
         return self.addresses[0]
+
+
+def _parse_networks(cidrs: Iterable[str]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    nets = []
+    for c in cidrs:
+        nets.append(ipaddress.ip_network(str(c).strip(), strict=False))
+    return nets
+
+
+def classify_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
+    """Return a reason string if the address is non-public, else None."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        return classify_ip(ip.ipv4_mapped)
+    if ip in METADATA_ADDRESSES:
+        return "cloud metadata endpoint"
+    if ip.is_loopback:
+        return "loopback address"
+    if ip.is_link_local:
+        return "link-local address"
+    if ip.is_multicast:
+        return "multicast address"
+    if ip.is_unspecified:
+        return "unspecified address"
+    if ip.is_reserved:
+        return "reserved address"
+    if ip.is_private:
+        return "private address"
+    for net in EXTRA_BLOCKED_NETS:
+        if ip.version == net.version and ip in net:
+            return f"non-public range {net}"
+    if not ip.is_global:
+        return "non-global address"
+    return None
+
+
+def check_ip(ip_str: str, private_cidrs: Iterable[str] = ()) -> None:
+    ip = ipaddress.ip_address(ip_str)
+    if ip in METADATA_ADDRESSES or (
+        isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped and ip.ipv4_mapped in METADATA_ADDRESSES
+    ):
+        raise BlockedDestination(f"{ip_str} is a cloud metadata endpoint")
+    reason = classify_ip(ip)
+    if reason is None:
+        return
+    nets = _parse_networks(private_cidrs)
+    effective = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+    if any(effective.version == n.version and effective in n for n in nets):
+        return
+    if get_settings().allow_private_targets_globally and reason in ("private address", "loopback address"):
+        return
+    raise BlockedDestination(f"{ip_str} is a {reason} and is not covered by an approved private integration")
