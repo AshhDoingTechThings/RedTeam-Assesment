@@ -79,3 +79,101 @@ function PolicyForm({ project, onDone, onCancel }: { project: Project; onDone: (
     </form>
   );
 }
+
+function AuthorizeForm({ project, policy, onDone, onCancel }: { project: Project; policy: ScopePolicy; onDone: () => void; onCancel: () => void }) {
+  const { orgId, me } = useSession();
+  const [statement, setStatement] = useState("");
+  const [confirm, setConfirm] = useState(false);
+  const act = useAction();
+  return (
+    <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); act.run(async () => {
+      await api(orgPath(orgId, `/projects/${project.id}/authorizations`), { body: { scope_policy_id: policy.id, statement, confirm: true } });
+      onDone();
+    }); }}>
+      <Notice tone="amber">This creates an immutable, signed authorization record. Testing is limited to exactly this scope for {policy.valid_days} day(s); it cannot be expanded by users or AI agents.</Notice>
+      <KV items={[["Hosts", policy.allowed_hosts.join(", ")], ["Categories", policy.allowed_categories.join(", ")],
+        ["Rate", `${policy.max_requests_per_second} req/s, ${policy.max_concurrency} concurrent, ${policy.max_requests_total} total`],
+        ["Responsible", me.user.full_name || me.user.email]]} />
+      <Field label="Authorization statement" hint="At least 40 characters, e.g. who owns the system and why testing is authorized.">
+        <Textarea required minLength={40} rows={4} value={statement} onChange={(e) => setStatement(e.target.value)} />
+      </Field>
+      <Checkbox checked={confirm} onChange={setConfirm} label="I confirm I own these assets or am authorized by their owner to test them within this scope." />
+      <ErrorBox message={act.error} />
+      <div className="flex justify-end gap-2"><Button type="button" onClick={onCancel}>Cancel</Button><Button variant="primary" disabled={!confirm} pending={act.pending}>Sign authorization</Button></div>
+    </form>
+  );
+}
+
+export function ScopeTab({ project }: { project: Project }) {
+  const { orgId, can } = useSession();
+  const policies = useApi<ScopePolicy[]>(orgPath(orgId, `/projects/${project.id}/scope-policies`));
+  const auths = useApi<AuthorizationRec[]>(orgPath(orgId, "/authorizations"));
+  const [creating, setCreating] = useState(false);
+  const [authorizing, setAuthorizing] = useState<ScopePolicy | null>(null);
+  const [verify, setVerify] = useState<Record<string, { signature_valid: boolean; revoked: boolean; expired: boolean }>>({});
+  const act = useAction();
+  const projectAuths = (auths.data ?? []).filter((a) => a.project_id === project.id);
+  const now = Date.now();
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader title="Scope policies" subtitle="Hosts, ports, paths, categories and rate limits. A policy becomes usable only once signed as an authorization."
+          actions={can("scope:write") && <Button size="sm" variant="primary" onClick={() => setCreating(true)}>New scope policy</Button>} />
+        {!policies.data?.length ? <div className="p-4"><Empty title="No scope policies" /></div> : (
+          <Table>
+            <thead><tr><Th>Policy</Th><Th>Hosts</Th><Th>Categories</Th><Th>Limits</Th><Th>Private</Th><Th /></tr></thead>
+            <tbody>{policies.data.map((p) => (
+              <Tr key={p.id}>
+                <Td className="font-medium text-ink">{p.name}</Td>
+                <Td><Mono>{p.allowed_hosts.join(", ")}{p.allowed_ports.length ? ` :${p.allowed_ports.join(",")}` : ""}</Mono></Td>
+                <Td>{p.allowed_categories.length} categories</Td>
+                <Td className="tabular-nums">{p.max_requests_per_second}/s · {p.max_requests_total}</Td>
+                <Td>{p.allow_private_network ? <Mono>{p.private_cidrs.join(", ")}</Mono> : "No"}</Td>
+                <Td className="text-right">{can("authorization:create") && <Button size="sm" onClick={() => setAuthorizing(p)}>Sign authorization</Button>}</Td>
+              </Tr>))}
+            </tbody>
+          </Table>
+        )}
+      </Card>
+      <Card>
+        <CardHeader title="Authorizations" subtitle="Immutable signed records. Every scanner job re-verifies the signature, validity window and revocation before sending a single request." />
+        {!projectAuths.length ? <div className="p-4"><Empty title="No authorizations signed" /></div> : (
+          <Table>
+            <thead><tr><Th>Record</Th><Th>Valid</Th><Th>Status</Th><Th>Integrity</Th><Th /></tr></thead>
+            <tbody>{projectAuths.map((a) => {
+              const state = a.revoked_at ? "revoked" : new Date(a.expires_at).getTime() < now ? "expired" : "active";
+              const v = verify[a.id];
+              return (
+                <Tr key={a.id}>
+                  <Td><Mono>{a.record_hash.slice(0, 16)}…</Mono><p className="max-w-md truncate text-[11.5px] text-ink-3">{a.statement}</p></Td>
+                  <Td>{fmtDate(a.valid_from)} → {fmtDate(a.expires_at)}</Td>
+                  <Td><StatusBadge status={state} /></Td>
+                  <Td>{v ? (v.signature_valid ? <Badge tone="green"><ShieldCheck className="h-3 w-3" />signature valid</Badge> : <Badge tone="red">SIGNATURE INVALID</Badge>) :
+                    <Button size="sm" variant="ghost" onClick={async () => {
+                      const r = await api<{ signature_valid: boolean; revoked: boolean; expired: boolean }>(orgPath(orgId, `/authorizations/${a.id}/verify`));
+                      setVerify({ ...verify, [a.id]: r });
+                    }}>Verify signature</Button>}</Td>
+                  <Td className="text-right">{state === "active" && can("authorization:revoke") &&
+                    <Button size="sm" variant="danger" pending={act.pending} onClick={() => {
+                      if (window.confirm("Revoke this authorization? Running assessments using it will stop.")) {
+                        act.run(async () => { await api(orgPath(orgId, `/authorizations/${a.id}/revoke`), { method: "POST" }); auths.reload(); });
+                      }
+                    }}>Revoke</Button>}</Td>
+                </Tr>);
+            })}</tbody>
+          </Table>
+        )}
+        <ErrorBox message={act.error} />
+      </Card>
+      <Modal open={creating} onClose={() => setCreating(false)} title="New scope policy" wide>
+        <PolicyForm project={project} onCancel={() => setCreating(false)} onDone={() => { setCreating(false); policies.reload(); }} />
+      </Modal>
+      {authorizing && (
+        <Modal open onClose={() => setAuthorizing(null)} title={`Sign authorization — ${authorizing.name}`} wide>
+          <AuthorizeForm project={project} policy={authorizing} onCancel={() => setAuthorizing(null)} onDone={() => { setAuthorizing(null); auths.reload(); }} />
+        </Modal>
+      )}
+    </div>
+  );
+}
