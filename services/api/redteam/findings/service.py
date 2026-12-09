@@ -132,3 +132,86 @@ def _preview(data: dict[str, Any]) -> dict[str, Any]:
     if len(text) <= 3000:
         return data
     return {"truncated": True, "keys": list(data)[:20], "excerpt": text[:2500]}
+
+
+def ingest_result(db: Session, *, assessment: Assessment, scan_run: ScanRun, result: dict[str, Any],
+                  assets: dict[str, Asset]) -> list[Finding]:
+    stored: list[Finding] = []
+    tool_version = result.get("tool_version", "")
+    now = utcnow()
+    for raw in result.get("findings", []):
+        verification, confidence, notes = verification_gate(raw)
+        raw = {**raw, "verification": verification, "confidence": confidence}
+        asset = assets.get(str(raw.get("asset_id"))) if raw.get("asset_id") else None
+        criticality = asset.criticality.value if asset else "medium"
+        severity, vector, cvss, risk = score(raw, criticality)
+        ft = get_type(raw["type_key"])
+        fp = fingerprint(assessment.project_id, raw)
+        observed_at = str(raw.get("endpoint", ""))[:1000]
+        if raw.get("dedupe_scope") == "origin":
+            raw = {**raw, "endpoint": _origin(observed_at)}
+        existing = db.execute(select(Finding).where(Finding.project_id == assessment.project_id,
+                                                    Finding.fingerprint == fp)).scalar_one_or_none()
+        impact = ft.impact + (f" Asset criticality: {criticality}." if asset else "")
+        keep = tuple(str(e.get("data", {}).get("canary", {}).get("marker", "")) for e in raw.get("evidence", [])
+                     if isinstance(e.get("data"), dict) and e["data"].get("canary"))
+        if existing is None:
+            finding = Finding(
+                org_id=assessment.org_id, project_id=assessment.project_id, assessment_id=assessment.id,
+                last_assessment_id=assessment.id, asset_id=asset.id if asset else None, scan_run_id=scan_run.id,
+                fingerprint=fp, type_key=raw["type_key"], title=raw["title"][:300], category=raw["category"],
+                description=raw.get("description", ""), endpoint=raw.get("endpoint", "")[:1000],
+                affected_endpoints=[observed_at] if observed_at else [],
+                component=raw.get("component", "")[:300], cwe=raw.get("cwe") or ft.cwe,
+                references=list(dict.fromkeys(list(ft.refs) + [r for r in raw.get("references", []) if r]))[:10],
+                severity=Severity(severity), cvss_vector=vector, cvss_score=cvss, business_impact=impact,
+                risk_score=risk, confidence=Confidence(confidence), verification=FindingVerification(verification),
+                exposure_class=ExposureClass(raw["exposure_class"]) if raw.get("exposure_class") else None,
+                testing_identity=raw.get("testing_identity", ""),
+                expected_permission=raw.get("expected_permission", ""),
+                observed_permission=raw.get("observed_permission", ""), reproduction=raw.get("reproduction", []),
+                remediation=raw.get("remediation") or ft.remediation, tool_name=scan_run.tool_name,
+                tool_version=tool_version, first_seen=now, last_seen=now,
+                history=[{"at": now.isoformat(), "assessment": str(assessment.id), "event": "detected",
+                          "verification": verification, "notes": notes}],
+            )
+            db.add(finding)
+            db.flush()
+        else:
+            finding = existing
+            if observed_at and observed_at not in (finding.affected_endpoints or []):
+                finding.affected_endpoints = [*(finding.affected_endpoints or []), observed_at][-50:]
+            same_run = finding.last_assessment_id == assessment.id and finding.status != FindingStatus.fixed
+            if VERIFICATION_RANK[verification] > VERIFICATION_RANK.get(finding.verification.value, 0):
+                finding.verification = FindingVerification(verification)
+                finding.confidence = Confidence(confidence)
+            if same_run:
+                # Another URL of the same weakness within this assessment: recorded above, not a new occurrence.
+                # Keep evidence for the first few affected URLs only (evidence minimisation).
+                if len(finding.affected_endpoints) <= 3:
+                    for item in raw.get("evidence", [])[:1]:
+                        store_evidence(db, org_id=assessment.org_id, assessment_id=assessment.id,
+                                       finding_id=finding.id, item=item, tool_name=scan_run.tool_name,
+                                       tool_version=tool_version, keep=keep)
+                stored.append(finding)
+                continue
+            event = "observed_again"
+            if finding.status == FindingStatus.fixed:
+                finding.status = FindingStatus.open
+                event = "regression"
+            finding.occurrences += 1
+            finding.last_seen = now
+            finding.last_assessment_id = assessment.id
+            finding.scan_run_id = scan_run.id
+            finding.severity, finding.cvss_vector, finding.cvss_score, finding.risk_score = (
+                Severity(severity), vector, cvss, risk)
+            finding.history = [*finding.history, {"at": now.isoformat(), "assessment": str(assessment.id),
+                                                  "event": event, "verification": verification, "notes": notes}][-50:]
+        for item in raw.get("evidence", []):
+            store_evidence(db, org_id=assessment.org_id, assessment_id=assessment.id, finding_id=finding.id,
+                           item=item, tool_name=scan_run.tool_name, tool_version=tool_version, keep=keep)
+        stored.append(finding)
+    for item in result.get("artifacts", []):
+        store_evidence(db, org_id=assessment.org_id, assessment_id=assessment.id, finding_id=None, item=item,
+                       tool_name=scan_run.tool_name, tool_version=tool_version)
+    return stored
