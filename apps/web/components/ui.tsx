@@ -59,3 +59,103 @@ export function CardHeader({ title, subtitle, actions, className }: {
 export function CardBody({ className, ...p }: React.HTMLAttributes<HTMLDivElement>) {
   return <div className={cn("p-4", className)} {...p} />;
 }
+
+export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: React.ReactNode; actions?: React.ReactNode }) {
+  return (
+    <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div>
+        <h1 className="text-lg font-semibold tracking-tight text-ink">{title}</h1>
+        {subtitle && <p className="mt-0.5 max-w-3xl text-[12.5px] text-ink-3">{subtitle}</p>}
+      </div>
+      {actions && <div className="flex items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+const inputCls =
+  "h-8 w-full rounded-md border border-line-strong bg-bg px-2.5 text-[12.5px] text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none disabled:opacity-60";
+export const Input = forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(function Input(
+  { className, ...p }, ref) {
+  return <input ref={ref} className={cn(inputCls, className)} {...p} />;
+});
+export const Textarea = forwardRef<HTMLTextAreaElement, React.TextareaHTMLAttributes<HTMLTextAreaElement>>(
+  function Textarea({ className, ...p }, ref) {
+    return <textarea ref={ref} className={cn(inputCls, "h-auto min-h-16 py-1.5", className)} {...p} />;
+  });
+export function Select({ className, children, ...p }: React.SelectHTMLAttributes<HTMLSelectElement>) {
+  return <select className={cn(inputCls, "pr-6", className)} {...p}>{children}</select>;
+}
+export function Field({ label, hint, children, className }: {
+  label: string; hint?: React.ReactNode; children: React.ReactNode; className?: string;
+}) {
+  return (
+    <label className={cn("block", className)}>
+      <span className="mb-1 block text-[11.5px] font-medium text-ink-2">{label}</span>
+      {children}
+      {hint && <span className="mt-1 block text-[11px] text-ink-3">{hint}</span>}
+    </label>
+  );
+}
+export function Checkbox({ label, checked, onChange, disabled, description }: {
+  label: React.ReactNode; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; description?: React.ReactNode;
+}) {
+  return (
+    <label className={cn("flex cursor-pointer items-start gap-2", disabled && "cursor-not-allowed opacity-50")}>
+      <input type="checkbox" className="mt-0.5 h-3.5 w-3.5 accent-accent" checked={checked} disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)} />
+      <span>
+        <span className="text-[12.5px] text-ink">{label}</span>
+        {description && <span className="block text-[11px] text-ink-3">{description}</span>}
+      </span>
+    </label>
+  );
+}
+
+const badgeVariants = cva("inline-flex items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ring-1 ring-inset", {
+  variants: {
+    tone: {
+      neutral: "bg-slate-500/10 text-ink-2 ring-slate-500/25",
+      blue: "bg-blue-500/10 text-blue-300 ring-blue-500/30",
+      green: "bg-emerald-500/10 text-emerald-300 ring-emerald-500/30",
+      amber: "bg-amber-500/10 text-amber-300 ring-amber-500/30",
+      orange: "bg-orange-500/10 text-orange-300 ring-orange-500/30",
+      red: "bg-red-500/10 text-red-300 ring-red-500/30",
+      violet: "bg-violet-500/10 text-violet-300 ring-violet-500/30",
+    },
+  },
+  defaultVariants: { tone: "neutral" },
+});
+export type Tone = NonNullable<VariantProps<typeof badgeVariants>["tone"]>;
+export function Badge({ tone, className, ...p }: React.HTMLAttributes<HTMLSpanElement> & { tone?: Tone }) {
+  return <span className={cn(badgeVariants({ tone }), className)} {...p} />;
+}
+
+const SEV: Record<string, Tone> = { critical: "red", high: "orange", medium: "amber", low: "blue", info: "neutral" };
+export function SeverityBadge({ severity }: { severity: string }) {
+  return <Badge tone={SEV[severity] ?? "neutral"} className="uppercase tracking-wide">{severity}</Badge>;
+}
+
+// Verification is never colour alone: icon + label.
+export function VerificationBadge({ value }: { value: string }) {
+  const map: Record<string, [Tone, React.ReactNode, string]> = {
+    confirmed: ["red", <ShieldAlert key="i" className="h-3 w-3" />, "Confirmed"],
+    validated: ["orange", <ShieldCheck key="i" className="h-3 w-3" />, "Validated"],
+    suspected: ["amber", <ShieldQuestion key="i" className="h-3 w-3" />, "Suspected"],
+    unverified: ["neutral", <CircleDashed key="i" className="h-3 w-3" />, "Unverified"],
+  };
+  const [tone, icon, label] = map[value] ?? ["neutral", null, value];
+  return <Badge tone={tone}>{icon}{label}</Badge>;
+}
+
+const STATUS: Record<string, Tone> = {
+  completed: "green", succeeded: "green", verified: "green", approved: "green", fixed: "green", active: "green",
+  ready: "green", enabled: "green", tested_passed: "green",
+  running: "blue", queued: "blue", planning: "blue", in_progress: "blue", in_remediation: "blue", proposed: "blue",
+  awaiting_approval: "amber", pending: "amber", partial: "amber", partially_tested: "amber", ready_for_retest: "violet",
+  open: "orange", tested_findings: "orange",
+  failed: "red", blocked: "red", rejected: "red", revoked: "red", cancelled: "neutral", skipped: "neutral",
+  not_tested: "neutral", not_installed: "neutral", expired: "neutral", accepted_risk: "neutral", false_positive: "neutral",
+};
+export function StatusBadge({ status, label }: { status: string; label?: string }) {
+  return <Badge tone={STATUS[status] ?? "neutral"}>{label ?? status.replaceAll("_", " ")}</Badge>;
+}
