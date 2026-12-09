@@ -645,3 +645,28 @@ def vet_model_text(text: str, secrets: list[str]) -> str:
     if redact_text(text) != text:
         return "model output contained credential-like material"
     return ""
+
+
+def coverage_matrix(categories: list[str], tasks: list[AgentTask]) -> list[dict[str, Any]]:
+    rows = []
+    for cat in categories:
+        ts = [t for t in tasks if t.category == cat]
+        done = [t for t in ts if t.status == TaskStatus.succeeded]
+        findings = sum(int(t.result_summary.get("findings", 0)) for t in done)
+        if done and not any(t.result_summary.get("partial") for t in done):
+            status = "tested_findings" if findings else "tested_passed"
+        elif done:
+            status = "partially_tested"
+        else:
+            status = "not_tested"
+        reasons = sorted({r for t in ts if t.status != TaskStatus.succeeded
+                          for r in ([t.result_summary.get("error")] if t.result_summary.get("error") else
+                                    [*t.policy_decision.get("reasons", [])[:1], f"task {t.status.value}"])
+                          if r})
+        if not ts:
+            reasons = ["no applicable assets, identities, canaries or integrations were configured"]
+        rows.append({"category": cat, "label": CATEGORIES[cat].label if cat in CATEGORIES else cat, "status": status,
+                     "tested": status in ("tested_findings", "tested_passed", "partially_tested"),
+                     "tasks": len(ts), "succeeded": len(done), "findings": findings, "reasons": reasons[:5],
+                     "checks_passed": sum(len(t.result_summary.get("checks_passed", [])) for t in done)})
+    return rows
