@@ -51,6 +51,7 @@ from redteam.net.control import ControlChannel
 from redteam.orchestrator.llm import LLMGateway
 from redteam.policy.catalog import CATEGORIES
 from redteam.policy.engine import TaskProposal, evaluate
+from redteam.scope.context import authorization_payload, load_assessment_guard
 from redteam.scope.guard import ScopeGuard, ScopeViolation, guard_from_record
 from redteam.security.redaction import redact_text
 from redteam.security.vault import SecretUnavailable, release_secret
@@ -78,13 +79,7 @@ class RunState(TypedDict, total=False):
 JobRunner = Callable[[dict[str, Any]], dict[str, Any]]
 
 
-def authorization_payload(auth: Authorization) -> dict[str, Any]:
-    return {"scope_snapshot": auth.scope_snapshot, "statement": auth.statement,
-            "responsible": str(auth.responsible_user_id), "signature": auth.signature,
-            "revoked": auth.revoked_at is not None}
-
-
-def load_guard(auth: Authorization) -> ScopeGuard:
+def load_guard(auth: Authorization) -> ScopeGuard:  # Full-mode helper kept for callers holding a record
     p = authorization_payload(auth)
     return guard_from_record(p["scope_snapshot"], p["statement"], p["responsible"], p["signature"],
                              revoked=p["revoked"])
@@ -107,7 +102,9 @@ class Orchestrator:
                                 {"dispatch": "dispatch", "finalize": "finalize"})
         g.add_conditional_edges("dispatch", self._after_dispatch,
                                 {"plan": "plan", "verify": "verify", "finalize": "finalize"})
-        g.add_edge("verify", "remediate")
+        g.add_node("analyze", self.analyze)
+        g.add_edge("verify", "analyze")
+        g.add_edge("analyze", "remediate")
         g.add_edge("remediate", "finalize")
         g.add_edge("finalize", END)
         self.graph = g.compile()
@@ -188,7 +185,7 @@ class Orchestrator:
     def _context(self, db: Session, a: Assessment, guard: ScopeGuard, phase: str) -> PlanningContext:
         snap = guard.snapshot
         assets = [dict(x) for x in snap.assets]
-        identities = db.execute(select(TestIdentity).where(
+        identities = [] if a.knowledge_mode == "black_box" else db.execute(select(TestIdentity).where(
             TestIdentity.project_id == a.project_id, TestIdentity.active.is_(True),
             TestIdentity.id.in_([uuid.UUID(i) for i in a.identity_ids] or [uuid.uuid4()]))).scalars().all()
         ident_ids = {str(i.id) for i in identities}
@@ -205,12 +202,15 @@ class Orchestrator:
             })
         ops: dict[str, list[dict[str, Any]]] = {}
         pages: dict[str, list[str]] = {}
+        techs: dict[str, list[str]] = {}
         asset_urls = {x["id"]: x["identifier"] for x in assets}
         for s in db.execute(select(AttackSurfaceItem).where(
                 AttackSurfaceItem.asset_id.in_([uuid.UUID(x["id"]) for x in assets]))).scalars():
             aid = str(s.asset_id)
             if s.kind == "api_operation":
                 ops.setdefault(aid, []).append(s.details)
+            elif s.kind == "technology":
+                techs.setdefault(aid, []).append(s.location)
             elif s.kind == "route" and "html" in str(s.details.get("content_type", "")) and s.details.get("status") == 200:
                 pages.setdefault(aid, []).append(urljoin(asset_urls[aid].rstrip("/") + "/", s.location.lstrip("/")))
         db_creds, cloud_creds = set(), set()
@@ -221,6 +221,8 @@ class Orchestrator:
                 if integ and integ.credential_ref_id:
                     (db_creds if x["type"] == "database" else cloud_creds).add(x["id"])
         return PlanningContext(phase=phase, categories=list(a.categories), assets=assets,
+                               assessment_mode=snap.assessment_mode, technologies=techs,
+                               knowledge_mode=a.knowledge_mode,
                                identities=[{"id": str(i.id), "name": i.name, "role_label": i.role_label}
                                            for i in identities], canaries=canaries, api_operations=ops,
                                db_credentials=db_creds, cloud_credentials=cloud_creds, pages=pages)
@@ -231,9 +233,8 @@ class Orchestrator:
         with system_session() as db:
             a = db.get(Assessment, uuid.UUID(state["assessment_id"]))
             run = db.get(AgentRun, uuid.UUID(state["run_id"]))
-            auth = db.get(Authorization, a.authorization_id)
             try:
-                guard = load_guard(auth)
+                guard, _ = load_assessment_guard(db, a)
                 guard.check_active()
             except ScopeViolation as exc:
                 a.status_detail = f"authorization invalid: {exc.reason}"
@@ -253,7 +254,10 @@ class Orchestrator:
             for p in proposals:
                 decision = evaluate(p, guard=guard, registry=get_registry(), assessment_categories=a.categories,
                                     identity_count=len(ctx.identities), environment=guard.snapshot.environment,
-                                    tool_health=health)
+                                    tool_health=health, knowledge_mode=a.knowledge_mode)
+                if decision.allowed and decision.requires_approval and guard.is_black_box:
+                    decision.allowed = False  # defence in depth: nothing in Black Box mode may be escalated
+                    decision.reasons.insert(0, "approvals are not available in External Discovery mode")
                 if not decision.allowed:
                     status = TaskStatus.blocked
                 elif p.params.get("_llm_skip") or not decision.tool_available:
@@ -267,6 +271,7 @@ class Orchestrator:
                     decision.reasons.insert(0, f"chief agent recommended skipping: {str(skip_reason)[:200]}")
                 task = AgentTask(org_id=a.org_id, assessment_id=a.id, agent_run_id=run.id,
                                  catalog_key=p.catalog_key, agent=p.agent, tool=p.tool, category=p.category,
+                                 assessment_mode=guard.snapshot.assessment_mode, knowledge_mode=a.knowledge_mode,
                                  mode=CATEGORIES[p.category].mode.value, asset_id=uuid.UUID(p.asset_id),
                                  target=p.target, params=p.params, priority=p.priority, rationale=p.rationale,
                                  status=status, requires_approval=decision.requires_approval,
@@ -280,7 +285,8 @@ class Orchestrator:
                 audit(db, org_id=a.org_id, actor_type="agent", actor_id=p.agent, action="task.proposed",
                       resource_type="agent_task", resource_id=task.id,
                       details={"tool": p.tool, "category": p.category, "status": status.value,
-                               "policy": decision.reasons[:3]})
+                               "policy": decision.reasons[:3], "assessment_mode": guard.snapshot.assessment_mode,
+                               "knowledge_mode": a.knowledge_mode})
             run.phase = phase
             if rationale:
                 run.plan_rationale = (run.plan_rationale + "\n\n" + rationale).strip()[:20000]
@@ -353,11 +359,12 @@ class Orchestrator:
         with system_session() as db:
             task = db.get(AgentTask, task_id)
             a = db.get(Assessment, task.assessment_id)
-            auth = db.get(Authorization, a.authorization_id)
             try:
-                guard = load_guard(auth)
+                guard, scope_payload = load_assessment_guard(db, a)
                 guard.check_active()
                 asset = dict(guard.asset(str(task.asset_id)))
+                if task.assessment_mode != guard.snapshot.assessment_mode or task.knowledge_mode != a.knowledge_mode:
+                    raise ScopeViolation("task mode does not match the assessment's signed scope")
             except ScopeViolation as exc:
                 task.status, task.finished_at = TaskStatus.blocked, utcnow()
                 task.result_summary = {"error": exc.reason}
@@ -383,12 +390,14 @@ class Orchestrator:
             scan_id = scan.id
             job = build_job(task_id=str(task.id), assessment_id=str(a.id), tool=task.tool, category_key=task.category,
                             mode=task.mode, asset=asset, target=task.target, params=params,
-                            authorization=authorization_payload(auth), budget=budget, identities=identities,
+                            authorization=scope_payload, budget=budget, identities=identities,
+                            knowledge_mode=task.knowledge_mode,
                             secrets=secrets)
             audit(db, org_id=a.org_id, actor_type="agent", actor_id=task.agent, action="task.dispatched",
                   resource_type="agent_task", resource_id=task.id,
                   details={"tool": task.tool, "category": task.category, "target": task.target,
-                           "identities": [i["label"] for i in identities], "budget": budget})
+                           "identities": [i["label"] for i in identities], "budget": budget,
+                           "assessment_mode": task.assessment_mode, "knowledge_mode": task.knowledge_mode})
         try:
             result = self.job_runner(job)
         except JobRejected as exc:
@@ -528,6 +537,24 @@ class Orchestrator:
             for rt in db.execute(select(RemediationTask).where(RemediationTask.finding_id == f.id)).scalars():
                 if rt.status != RemediationStatus.wont_fix:
                     rt.status = new_status
+
+    def analyze(self, state: RunState) -> RunState:
+        """Attack Path Intelligence Agent + Risk Analysis Agent: evidence-based, no target interaction."""
+        from redteam.analysis.attack_paths import build_attack_graph, prioritize_risk
+
+        with system_session() as db:
+            a = db.get(Assessment, uuid.UUID(state["assessment_id"]))
+            run = db.get(AgentRun, uuid.UUID(state["run_id"]))
+            graph_ = build_attack_graph(db, a)
+            risk = prioritize_risk(db, a, graph_)
+            run.state = {**run.state, "attack_paths": graph_["summary"], "risk_analysis": risk}
+            audit(db, org_id=a.org_id, actor_type="agent", actor_id="attack_path", action="attack_paths.analyzed",
+                  resource_type="assessment", resource_id=a.id, details=graph_["summary"])
+            audit(db, org_id=a.org_id, actor_type="agent", actor_id="risk", action="risk.prioritized",
+                  resource_type="assessment", resource_id=a.id,
+                  details={"verified_risk_score": risk["verified_risk_score"], "top": [r["title"] for r in
+                                                                                      risk["priorities"][:5]]})
+        return {}
 
     def remediate(self, state: RunState) -> RunState:
         with system_session() as db:
