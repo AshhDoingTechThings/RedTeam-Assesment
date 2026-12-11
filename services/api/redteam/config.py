@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     signing_key: SecretStr = Field(default=SecretStr(""))
     # Seals credentials for the scanner plane only; the control plane encrypts, scanners decrypt.
     scanner_key: SecretStr = Field(default=SecretStr(""))
+    # Scanner job envelopes are signed with Ed25519. The control plane holds the private key (base64url seed, 32
+    # bytes) and its key id; scanner workers hold only public keys: {"key-id": "base64url public key", ...}.
+    job_signing_key: SecretStr = Field(default=SecretStr(""))
+    job_signing_key_id: str = ""
+    job_verify_keys: dict[str, str] = Field(default_factory=dict)
 
     session_ttl_minutes: int = 480
     session_idle_minutes: int = 60
