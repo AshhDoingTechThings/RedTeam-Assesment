@@ -3,6 +3,8 @@ import { Bot, OctagonX, RotateCcw, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import { AttackPathsPanel } from "@/components/attack-paths";
+import { ModeBadges } from "@/components/modes";
 import { MODE_TONE } from "@/components/project/scope";
 import { Badge, Button, Card, CardBody, CardHeader, Empty, ErrorBox, Input, Mono, Notice, PageHeader, SeverityBadge, Spinner, Stat, StatusBadge, Table, Td, Th, Tr, VerificationBadge, fmtAgo, fmtDate } from "@/components/ui";
 import { api, orgPath } from "@/lib/api";
@@ -121,25 +123,29 @@ export default function OperationPage() {
   const taskById = new Map(tasks.map((t) => [t.id, t]));
   const done = tasks.filter((t) => ["succeeded", "failed", "blocked", "skipped", "cancelled", "rejected"].includes(t.status)).length;
   const summary = run?.summary;
+  const launchPerm = a.assessment_mode === "external_black_box" ? "assessment:launch_black_box" : "assessment:launch";
 
   return (
     <>
       <PageHeader title={a.name} subtitle={<>{a.objective || "No objective provided"} · started {fmtDate(a.started_at)}{a.retest_of_id && <> · retest of <Link className="text-accent" href={`/operations/${a.retest_of_id}`}>previous run</Link></>}</>}
         actions={<>
+          <ModeBadges scope={a.authorization_scope} knowledge={a.knowledge_mode} />
           <StatusBadge status={a.status} />
-          {(live || a.status === "awaiting_approval") && can("assessment:launch") && (
+          {(live || a.status === "awaiting_approval") && can(launchPerm) && (
             <Button variant="danger" pending={act.pending} onClick={() => {
               if (window.confirm("Emergency stop: cancel all running and queued tasks for this assessment?")) {
                 act.run(async () => { await api(orgPath(orgId, `/assessments/${a.id}/cancel`), { method: "POST" }); detail.reload(); });
               }
             }}><OctagonX className="h-3.5 w-3.5" />Emergency stop</Button>)}
-          {a.status === "completed" && can("assessment:launch") && (findings.data ?? []).some((f) => f.status === "open") && (
+          {a.status === "completed" && can(launchPerm) && (findings.data ?? []).some((f) => f.status === "open") && (
             <Button pending={act.pending} onClick={() => act.run(async () => {
               const r = await api<Assessment>(orgPath(orgId, `/assessments/${a.id}/retest`), { method: "POST" });
               router.push(`/operations/${r.id}`);
             })}><RotateCcw className="h-3.5 w-3.5" />Retest open findings</Button>)}
         </>} />
       <ErrorBox message={act.error} />
+      {a.authorization_scope === "external_discovery" && (
+        <div className="mb-3"><Notice>External Discovery (Black Box): passive, unauthenticated observation of <span className="font-mono">{a.target_host}</span> under a server-signed scope. Results are indicators; none is reported as exploited.</Notice></div>)}
       {a.status_detail && <div className="mb-3"><Notice tone={a.status === "failed" ? "amber" : "blue"}>{a.status_detail}</Notice></div>}
 
       <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-5">
@@ -192,6 +198,7 @@ export default function OperationPage() {
               </tbody>
             </Table>
           </Card>
+          <AttackPathsPanel assessmentId={a.id} live={live} />
           <Card>
             <CardHeader title="Findings from this assessment" actions={<Link className="text-[11.5px] text-accent hover:underline" href={`/findings?assessment=${a.id}`}>Open in Vulnerabilities</Link>} />
             {!(findings.data ?? []).length ? <div className="p-4"><Empty title={live ? "Assessment in progress" : "No findings"} /></div> : (
