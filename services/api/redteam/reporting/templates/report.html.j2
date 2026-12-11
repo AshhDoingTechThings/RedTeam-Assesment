@@ -39,6 +39,7 @@
 <section class="cover">
   <span class="tag">{{ r.meta.classification }}</span>
   <h1>{{ r.cover.title }}</h1>
+  <div><span class="tag">Mode: {{ r.assessment_mode.label }}</span></div>
   <div>{{ r.cover.organization }} &middot; {{ r.cover.project }}</div>
   <div class="muted" style="color:#94a3b8;margin-top:16px">Assessment {{ r.cover.assessment_id }} &middot; status {{ r.cover.status }}<br>
   {{ r.cover.started_at or "-" }} &rarr; {{ r.cover.completed_at or "-" }} &middot; generated {{ r.meta.generated_at }}</div>
@@ -54,6 +55,14 @@
 {% if r.executive_summary.ai_narrative.key_risks %}<ul>{% for k in r.executive_summary.ai_narrative.key_risks %}<li>{{ k }}</li>{% endfor %}</ul>{% endif %}</div>{% endif %}
 <p class="muted">Summary source: {{ r.executive_summary.source }}.</p>
 
+<div class="advisory"><h3>Assessment mode: {{ r.assessment_mode.label }}</h3><p>{{ r.assessment_mode.description }}</p></div>
+
+<h3>Confirmed vs suspected exposures</h3>
+<p class="muted">{{ r.exposure_summary.statement }}</p>
+<table><tr><th>Confirmed exposures ({{ r.exposure_summary.confirmed_count }})</th><th>Suspected exposures / indicators ({{ r.exposure_summary.suspected_count }})</th></tr>
+<tr><td>{% for x in r.exposure_summary.confirmed %}<div><span class="ver ver-confirmed">confirmed</span> <a href="#f-{{ x.id }}">{{ x.title }}</a></div>{% else %}None{% endfor %}</td>
+<td>{% for x in r.exposure_summary.suspected %}<div><span class="ver ver-{{ x.verification }}">{{ x.verification }}</span> <a href="#f-{{ x.id }}">{{ x.title }}</a></div>{% else %}None{% endfor %}</td></tr></table>
+
 <h2><small>3</small>Assessment Scope</h2>
 <div class="kv">
   <div>Environment</div><div>{{ r.scope.environment }}</div>
@@ -66,6 +75,18 @@
 <table><tr><th>Asset</th><th>Type</th><th>Identifier</th><th>Criticality</th></tr>
 {% for a in r.scope.assets %}<tr><td>{{ a.name }}</td><td>{{ a.type }}</td><td>{{ a.identifier }}</td><td>{{ a.criticality }}</td></tr>{% endfor %}</table>
 
+{% if r.black_box %}{% set bb = r.black_box %}
+<h2><small>4</small>Black Box Context</h2>
+<div class="kv">
+  <div>Target</div><div>{{ bb.context.target }}</div>
+  <div>Ownership verified</div><div>No - passive public observation only</div>
+  <div>Requested by</div><div>{{ bb.context.requested_by }}</div>
+  <div>Valid</div><div>{{ bb.context.valid_from }} &rarr; {{ bb.context.expires_at }}</div>
+  <div>Scope signature</div><div>{{ "valid" if bb.context.signature_valid else "INVALID" }}</div>
+  <div>Rate / budget</div><div>{{ bb.context.rate_limit_rps }} req/s &middot; {{ bb.context.request_budget }} requests &middot; robots.txt respected</div>
+</div>
+<p><em>{{ bb.context.acknowledgement }}</em></p>
+{% else %}
 <h2><small>4</small>Authorization Details</h2>
 <div class="kv">
   <div>Authorization ID</div><div>{{ r.authorization.id }}</div>
@@ -75,6 +96,11 @@
   <div>Signature</div><div>{{ "valid" if r.authorization.signature_valid else "INVALID" }}{% if r.authorization.revoked_at %} &middot; revoked {{ r.authorization.revoked_at }}{% endif %}</div>
 </div>
 <p><em>{{ r.authorization.statement }}</em></p>
+
+{% if r.full %}
+<h3>Test identities</h3>
+{% if r.full.test_identities %}<table><tr><th>Identity</th><th>Role</th><th>Auth type</th></tr>{% for i in r.full.test_identities %}<tr><td>{{ i.name }}</td><td>{{ i.role }}</td><td>{{ i.auth_type }}</td></tr>{% endfor %}</table>{% else %}<p class="muted">No test identities were used (unauthenticated testing only).</p>{% endif %}
+{% endif %}{% endif %}
 
 <h2><small>5</small>Application Architecture</h2>
 <p>{{ r.architecture.routes }} routes, {{ r.architecture.api_operations }} documented API operations and {{ r.architecture.forms }} forms were observed.</p>
@@ -103,12 +129,39 @@
 {% for f in sec.findings %}<p><span class="sev sev-{{ f.severity }}">{{ f.severity }}</span> <span class="ver ver-{{ f.verification }}">{{ f.verification }}</span> <a href="#f-{{ f.id }}">{{ f.title }}</a></p>{% endfor %}
 {% endif %}
 {% endmacro %}
+{% macro flist(items, empty) %}{% for f in items %}<p><span class="sev sev-{{ f.severity }}">{{ f.severity }}</span> <span class="ver ver-{{ f.verification }}">{{ f.verification }}</span> {{ f.confidence }} confidence &middot; <a href="#f-{{ f.id }}">{{ f.title }}</a><br><span class="muted">{{ f.endpoint }}</span></p>{% else %}<p class="muted">{{ empty }}</p>{% endfor %}{% endmacro %}
+{% if r.black_box %}{% set bb = r.black_box %}
+<h2><small>8</small>Public Attack Surface</h2>
+<p>{{ bb.public_attack_surface.subdomains|length }} certificate-transparency hostnames (recorded, never scanned), {{ bb.public_attack_surface.robots_disallow|length }} robots.txt disallow rules, {{ bb.discovered_assets|length }} discovered assets.</p>
+{% if bb.public_attack_surface.subdomains %}<table><tr><th>Hostname</th><th>In scope</th><th>Scanned</th></tr>{% for d in bb.public_attack_surface.subdomains[:100] %}<tr><td>{{ d.host }}</td><td>{{ "yes" if d.in_scope else "no" }}</td><td>no</td></tr>{% endfor %}</table>{% endif %}
+<h2><small>9</small>Technology Information</h2>
+{% if bb.technologies %}<ul>{% for t in bb.technologies %}<li>{{ t }}</li>{% endfor %}</ul>{% else %}<p class="muted">No technologies fingerprinted.</p>{% endif %}
+<h2><small>10</small>Public Endpoints</h2>
+{% if bb.public_endpoints %}<ul>{% for e in bb.public_endpoints[:150] %}<li><code>{{ e }}</code></li>{% endfor %}</ul>{% else %}<p class="muted">No public endpoints recorded.</p>{% endif %}
+<h2><small>11</small>Security Configuration Findings</h2>
+{{ flist(bb.security_configuration_findings, "No configuration weaknesses observed.") }}
+<h2><small>12</small>Exposure Indicators</h2>
+<p class="muted">Recorded from public metadata (locations, response metadata, risk indicators). Content was not retrieved. These are not confirmed vulnerabilities.</p>
+{{ flist(bb.exposure_indicators, "No exposure indicators observed.") }}
+<h2><small>13</small>Confidence Levels &amp; Unverified Observations</h2>
+<p>{% for k, v in bb.confidence_levels.items() %}{{ k }}: {{ v }}{% if not loop.last %} &middot; {% endif %}{% endfor %}</p>
+{{ flist(bb.unverified_observations, "No unverified observations.") }}
+<h3>Recommended owner actions</h3>
+<ol>{% for x in bb.recommended_owner_actions %}<li>{{ x }}</li>{% endfor %}</ol>
+{% else %}
 {{ area(8, "Authentication Assessment", r.authentication) }}
 {{ area(9, "Authorization Assessment", r.authorization_assessment) }}
 {{ area(10, "API Security Assessment", r.api_security) }}
 {{ area(11, "Database Security Assessment", r.database_security) }}
 {{ area(12, "Data Exposure Assessment", r.data_exposure) }}
 {{ area(13, "Infrastructure Assessment", r.infrastructure) }}
+{% if r.full %}
+<h3>Authenticated assessment results</h3>
+{{ flist(r.full.authenticated_results, "No findings from authenticated identities.") }}
+<h3>Verified synthetic data access</h3>
+{{ flist(r.full.verified_synthetic_data_access, "No synthetic canary data was accessed by an unauthorized identity.") }}
+{% endif %}
+{% endif %}
 
 <h2><small>14</small>Vulnerability Register</h2>
 {% if r.vulnerability_register %}<table><tr><th>Severity</th><th>Title</th><th>CVSS</th><th>Verification</th><th>Confidence</th><th>Status</th></tr>
