@@ -12,7 +12,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 
 from redteam.api.deps import client_ip
-from redteam.api.routers import assessments, auth, findings, platform, projects
+from redteam.api.routers import assessments, auth, findings, operator, platform, projects
 from redteam.config import get_settings
 from redteam.coord import limiter, require_redis
 from redteam.db.base import session_factory, system_session
@@ -75,7 +75,8 @@ def create_app() -> FastAPI:
             response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         return response
 
-    for r in (auth.router, auth.orgs_router, projects.router, assessments.router, findings.router, platform.router):
+    for r in (auth.router, auth.orgs_router, projects.router, assessments.router, findings.router, platform.router,
+              operator.router):
         app.include_router(r)
 
     @app.get("/healthz", include_in_schema=False)
