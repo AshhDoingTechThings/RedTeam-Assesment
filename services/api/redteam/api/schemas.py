@@ -312,17 +312,61 @@ class CanaryOut(ORM):
 
 # ---------------------------------------------------------------- assessments
 class AssessmentIn(BaseModel):
-    authorization_id: uuid.UUID
+    """Launch request. ``assessment_mode`` selects the permission policy; the server derives everything else from
+    the mode (Full: the signed authorization; Black Box: a server-synthesized passive scope). Fields that belong
+    to the other mode are rejected, never silently honoured."""
+
+    model_config = ConfigDict(extra="forbid")
+    # Authorization scope. Either name is accepted: external_discovery == external_black_box,
+    # authorized_adversarial == authorized_full. The two fields must agree when both are sent.
+    assessment_mode: Literal["authorized_full", "external_black_box"] | None = None
+    authorization_scope: Literal["external_discovery", "authorized_adversarial"] | None = None
+    # Knowledge given to the agents. External Discovery is always black_box; omitted for an authorized
+    # assessment, it is inferred from the categories and identities requested.
+    knowledge_mode: Literal["black_box", "grey_box", "white_box"] | None = None
+    authorization_id: uuid.UUID | None = None  # Full only
+    asset_id: uuid.UUID | None = None  # Black Box only
+    acknowledge: bool = False  # Black Box only: acknowledgement of the passive-only limitations
     name: str = Field(min_length=1, max_length=200)
     objective: str = Field(default="", max_length=4000)
-    categories: list[str] = Field(min_length=1)
+    categories: list[str] = Field(default_factory=list)
     identity_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
+
+    @property
+    def resolved_mode(self) -> str:
+        from_scope = {"external_discovery": "external_black_box", "authorized_adversarial": "authorized_full"}
+        return self.assessment_mode or from_scope.get(self.authorization_scope or "", "authorized_full")
+
+    def mode_problems(self) -> list[str]:
+        if self.assessment_mode and self.authorization_scope:
+            scope_of = {"external_black_box": "external_discovery", "authorized_full": "authorized_adversarial"}
+            if scope_of[self.assessment_mode] != self.authorization_scope:
+                return ["assessment_mode and authorization_scope disagree"]
+        if self.resolved_mode == "external_black_box" and self.knowledge_mode not in (None, "black_box"):
+            return ["External Discovery is always Black Box: internal knowledge requires an authorized engagement"]
+        if self.resolved_mode == "authorized_full":
+            out = [] if self.authorization_id else ["authorization_id is required for an Authorized Full assessment"]
+            if self.asset_id:
+                out.append("asset_id is only used by External Discovery assessments")
+            if not self.categories:
+                out.append("select at least one test category")
+            return out
+        out = [] if self.asset_id else ["asset_id is required for an External Black Box assessment"]
+        if self.authorization_id:
+            out.append("External Discovery assessments do not use an authorization record")
+        if self.identity_ids:
+            out.append("test identities (authenticated access) are not available in External Discovery mode")
+        return out
 
 
 class AssessmentOut(ORM):
     id: uuid.UUID
     project_id: uuid.UUID
-    authorization_id: uuid.UUID
+    authorization_id: uuid.UUID | None
+    assessment_mode: str
+    authorization_scope: str
+    knowledge_mode: str
+    target_host: str
     name: str
     objective: str
     status: str
@@ -338,6 +382,8 @@ class AssessmentOut(ORM):
 
 class TaskOut(ORM):
     id: uuid.UUID
+    assessment_mode: str
+    knowledge_mode: str
     agent: str
     tool: str
     category: str
@@ -377,6 +423,8 @@ class FindingOut(ORM):
     id: uuid.UUID
     project_id: uuid.UUID
     assessment_id: uuid.UUID
+    assessment_mode: str
+    knowledge_mode: str
     last_assessment_id: uuid.UUID
     asset_id: uuid.UUID | None
     type_key: str
@@ -456,6 +504,8 @@ class ReportIn(BaseModel):
 class ReportOut(ORM):
     id: uuid.UUID
     assessment_id: uuid.UUID
+    assessment_mode: str
+    knowledge_mode: str
     format: str
     status: str
     sha256: str
