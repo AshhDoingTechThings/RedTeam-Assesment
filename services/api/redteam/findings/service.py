@@ -26,6 +26,7 @@ from redteam.db.models import (
 )
 from redteam.knowledge.catalog import get_type
 from redteam.knowledge.cvss import base_score, severity_for
+from redteam.policy.modes import AssessmentMode, cap_exposure_class, cap_verification, parse_mode, policy
 from redteam.security.crypto import canonical_json
 from redteam.security.redaction import redact_obj
 from redteam.storage.objects import get_store
@@ -53,12 +54,35 @@ def _origin(endpoint: str) -> str:
     return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else _norm_endpoint(endpoint)
 
 
-def fingerprint(project_id: uuid.UUID, f: dict[str, Any]) -> str:
+def fingerprint(project_id: uuid.UUID, f: dict[str, Any], mode: str | None = None) -> str:
     """Stable identity of a finding across runs. Origin-scoped findings (site-wide configuration weaknesses) are
-    keyed by scheme://host:port so the same missing header on ten pages is one finding with ten affected URLs."""
+    keyed by scheme://host:port so the same missing header on ten pages is one finding with ten affected URLs.
+
+    Black Box findings live in their own identity space: an authorized assessment of the same asset never merges
+    into (and so never upgrades the verification of) a finding observed passively, and vice versa. Full findings
+    keep the original key so findings recorded before operating modes existed still de-duplicate."""
     where = _origin(f.get("endpoint", "")) if f.get("dedupe_scope") == "origin" else _norm_endpoint(f.get("endpoint", ""))
-    key = "|".join([str(project_id), f["type_key"], str(f.get("asset_id") or ""), where, f.get("dedupe_key", "")])
-    return hashlib.sha256(key.encode()).hexdigest()
+    parts = [str(project_id), f["type_key"], str(f.get("asset_id") or ""), where, f.get("dedupe_key", "")]
+    if parse_mode(mode) == AssessmentMode.external_black_box:
+        parts.append(AssessmentMode.external_black_box.value)
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+
+def apply_mode(mode: str | None, f: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    """Mode rules applied to every incoming finding, whatever the scanner claimed. Returns (finding or None to
+    drop, notes)."""
+    notes: list[str] = []
+    p = policy(mode)
+    if p.allowed_categories is not None and f.get("category") not in p.allowed_categories:
+        return None, [f"dropped: category {f.get('category')!r} is not permitted in {p.label} mode"]
+    verification = cap_verification(mode, f.get("verification") or "suspected")
+    if verification != f.get("verification"):
+        notes.append(f"capped at {verification}: {p.label} mode cannot confirm exploitation")
+    exposure = cap_exposure_class(mode, f.get("exposure_class"))
+    if exposure != f.get("exposure_class"):
+        notes.append(f"exposure class {f.get('exposure_class')} not permitted in {p.label} mode: recorded as "
+                     f"{exposure}")
+    return {**f, "verification": verification, "exposure_class": exposure}, notes
 
 
 def verification_gate(f: dict[str, Any]) -> tuple[str, str, list[str]]:
@@ -139,14 +163,24 @@ def ingest_result(db: Session, *, assessment: Assessment, scan_run: ScanRun, res
     stored: list[Finding] = []
     tool_version = result.get("tool_version", "")
     now = utcnow()
+    mode = assessment.assessment_mode
     for raw in result.get("findings", []):
         verification, confidence, notes = verification_gate(raw)
-        raw = {**raw, "verification": verification, "confidence": confidence}
+        moded, mode_notes = apply_mode(mode, {**raw, "verification": verification, "confidence": confidence})
+        if moded is None:
+            scan_run.stats = {**(scan_run.stats or {}), "mode_dropped": [*(scan_run.stats or {}).get(
+                "mode_dropped", []), *mode_notes][:20]}
+            continue
+        raw, notes = moded, notes + mode_notes
+        verification = raw["verification"]
+        if verification == "suspected" and confidence == "high":
+            confidence = "medium"
+        raw["confidence"] = confidence
         asset = assets.get(str(raw.get("asset_id"))) if raw.get("asset_id") else None
         criticality = asset.criticality.value if asset else "medium"
         severity, vector, cvss, risk = score(raw, criticality)
         ft = get_type(raw["type_key"])
-        fp = fingerprint(assessment.project_id, raw)
+        fp = fingerprint(assessment.project_id, raw, mode)
         observed_at = str(raw.get("endpoint", ""))[:1000]
         if raw.get("dedupe_scope") == "origin":
             raw = {**raw, "endpoint": _origin(observed_at)}
@@ -158,6 +192,7 @@ def ingest_result(db: Session, *, assessment: Assessment, scan_run: ScanRun, res
         if existing is None:
             finding = Finding(
                 org_id=assessment.org_id, project_id=assessment.project_id, assessment_id=assessment.id,
+                assessment_mode=parse_mode(mode).value, knowledge_mode=assessment.knowledge_mode or "black_box",
                 last_assessment_id=assessment.id, asset_id=asset.id if asset else None, scan_run_id=scan_run.id,
                 fingerprint=fp, type_key=raw["type_key"], title=raw["title"][:300], category=raw["category"],
                 description=raw.get("description", ""), endpoint=raw.get("endpoint", "")[:1000],
