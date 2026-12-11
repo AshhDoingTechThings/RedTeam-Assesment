@@ -9,10 +9,15 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from redteam.config import get_settings
 from redteam.net.guard import BlockedDestination, ResolvedTarget, resolve_and_check
 from redteam.security.crypto import canonical_json, verify_signature
 
 AUTH_SIGNATURE_PURPOSE = "authorization-record"
+# Server-synthesized passive scope of an External Black Box assessment. A different HMAC purpose means a Black Box
+# context can never be presented as (or verified as) an owner authorization record, and vice versa.
+BLACK_BOX_SIGNATURE_PURPOSE = "black-box-scope-context"
+BLACK_BOX = "external_black_box"
 
 
 class ScopeViolation(Exception):
@@ -41,6 +46,7 @@ class ScopeSnapshot:
     valid_from: str
     expires_at: str
     extra: dict[str, Any] = field(default_factory=dict)
+    assessment_mode: str = "authorized_full"  # bound into the signed snapshot; absent in pre-mode records
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ScopeSnapshot:
@@ -62,6 +68,7 @@ class ScopeSnapshot:
             private_cidrs=tuple(d.get("private_cidrs", [])),
             valid_from=str(d["valid_from"]),
             expires_at=str(d["expires_at"]),
+            assessment_mode=str(d.get("assessment_mode") or "authorized_full"),
         )
 
 
@@ -113,6 +120,20 @@ class ScopeGuard:
         if category not in self.snapshot.allowed_categories:
             raise ScopeViolation(f"category {category!r} is not authorized for this assessment")
 
+    @property
+    def is_black_box(self) -> bool:
+        return self.snapshot.assessment_mode == BLACK_BOX
+
+    def check_task_mode(self, *, category: str, tool: str, identity_count: int = 0,
+                        test_mode: str | None = None) -> None:
+        """Operating-mode permission policy, bound to the signed snapshot (not to anything the caller says)."""
+        from redteam.policy.modes import task_violations
+
+        problems = task_violations(self.snapshot.assessment_mode, category=category, tool=tool,
+                                   identity_count=identity_count, test_mode=test_mode)
+        if problems:
+            raise ScopeViolation("; ".join(problems))
+
     def asset(self, asset_id: str) -> dict[str, Any]:
         for a in self.snapshot.assets:
             if str(a["id"]) == str(asset_id):
@@ -156,6 +177,8 @@ class ScopeGuard:
 
     def check_host(self, host: str) -> ResolvedTarget:
         cidrs = self.snapshot.private_cidrs if self.snapshot.allow_private_network else ()
+        if self.is_black_box and get_settings().environment in ("staging", "production"):
+            cidrs = ()  # Black Box never reaches private networks outside the development lab
         try:
             return resolve_and_check(host, cidrs)
         except BlockedDestination as exc:
@@ -182,10 +205,14 @@ def snapshot_payload(snapshot: dict[str, Any], statement: str, responsible: str)
     return canonical_json({"snapshot": snapshot, "statement": statement, "responsible": responsible})
 
 
+def signature_purpose(scope_snapshot: dict[str, Any]) -> str:
+    return BLACK_BOX_SIGNATURE_PURPOSE if scope_snapshot.get("assessment_mode") == BLACK_BOX else AUTH_SIGNATURE_PURPOSE
+
+
 def guard_from_record(scope_snapshot: dict[str, Any], statement: str, responsible: str, signature: str,
                       *, revoked: bool = False) -> ScopeGuard:
     """Build a guard only if the record's signature verifies - a tampered snapshot cannot widen scope."""
     if not verify_signature(snapshot_payload(scope_snapshot, statement, responsible), signature,
-                            AUTH_SIGNATURE_PURPOSE):
+                            signature_purpose(scope_snapshot)):
         raise ScopeViolation("authorization record signature is invalid")
     return ScopeGuard(ScopeSnapshot.from_dict(scope_snapshot), revoked=revoked)

@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     llm_max_untrusted_chars: int = 4000
 
     # Platform-wide safety rails
+    # External Discovery mode never reaches private networks. The only exception is the local security lab in
+    # development/test (ignored in staging/production).
+    black_box_lab_cidrs: list[str] = Field(default_factory=list)
+    black_box_daily_limit_per_org: int = 25
+    black_box_hourly_limit_per_target: int = 3
     public_intel_external_lookups: bool = True  # crt.sh certificate transparency and OSV advisory queries
     ct_log_url: str = "https://crt.sh"
     osv_api_url: str = "https://api.osv.dev"

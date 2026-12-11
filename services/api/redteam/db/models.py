@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Enum,
     Float,
     ForeignKey,
@@ -353,9 +354,34 @@ class Integration(IdMixin, TimestampMixin, Base):
 # ---------------------------------------------------------------- assessments & agents
 class Assessment(IdMixin, TimestampMixin, Base):
     __tablename__ = "assessments"
+    __table_args__ = (
+        CheckConstraint("assessment_mode IN ('external_black_box', 'authorized_full')", name="ck_assessments_mode"),
+        CheckConstraint(
+            "(assessment_mode = 'authorized_full' AND authorization_id IS NOT NULL AND scope_context IS NULL) OR "
+            "(assessment_mode = 'external_black_box' AND authorization_id IS NULL AND scope_context IS NOT NULL)",
+            name="ck_assessments_mode_context"),
+        CheckConstraint("knowledge_mode IN ('black_box', 'grey_box', 'white_box')", name="knowledge"),
+        CheckConstraint("authorization_scope IN ('external_discovery', 'authorized_adversarial')",
+                        name="scope"),
+        CheckConstraint(
+            "(authorization_scope = 'external_discovery' AND assessment_mode = 'external_black_box' "
+            " AND knowledge_mode = 'black_box') OR "
+            "(authorization_scope = 'authorized_adversarial' AND assessment_mode = 'authorized_full')",
+            name="scope_matches_mode"),
+        Index("ix_assessments_org_mode_created", "org_id", "assessment_mode", "created_at"),
+    )
     org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    authorization_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("authorizations.id"))
+    # Full: the signed authorization record. Black Box: NULL, with a server-signed passive scope_context instead.
+    authorization_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("authorizations.id"), nullable=True)
+    assessment_mode: Mapped[str] = mapped_column(String(30), default="authorized_full",
+                                                 server_default="authorized_full")
+    # Two independent axes (assessment_mode above is the legacy name of authorization_scope).
+    authorization_scope: Mapped[str] = mapped_column(String(30), default="authorized_adversarial",
+                                                     server_default="authorized_adversarial")
+    knowledge_mode: Mapped[str] = mapped_column(String(20), default="black_box", server_default="black_box")
+    scope_context: Mapped[dict[str, Any] | None] = mapped_column(nullable=True)
+    target_host: Mapped[str] = mapped_column(String(255), default="", server_default="")
     name: Mapped[str] = mapped_column(String(200))
     objective: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[AssessmentStatus] = mapped_column(_enum(AssessmentStatus), default=AssessmentStatus.draft)
@@ -392,6 +418,9 @@ class AgentTask(IdMixin, TimestampMixin, Base):
     agent_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True)
     catalog_key: Mapped[str] = mapped_column(String(200))
     agent: Mapped[str] = mapped_column(String(60))
+    assessment_mode: Mapped[str] = mapped_column(String(30), default="authorized_full",
+                                                 server_default="authorized_full")
+    knowledge_mode: Mapped[str] = mapped_column(String(20), default="black_box", server_default="black_box")
     tool: Mapped[str] = mapped_column(String(60))
     category: Mapped[str] = mapped_column(String(60))
     mode: Mapped[str] = mapped_column(String(20), default="passive")
@@ -457,6 +486,9 @@ class Finding(IdMixin, TimestampMixin, Base):
     scan_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("scan_runs.id"), nullable=True)
     fingerprint: Mapped[str] = mapped_column(String(64))
     type_key: Mapped[str] = mapped_column(String(80))
+    assessment_mode: Mapped[str] = mapped_column(String(30), default="authorized_full",
+                                                 server_default="authorized_full")
+    knowledge_mode: Mapped[str] = mapped_column(String(20), default="black_box", server_default="black_box")
     title: Mapped[str] = mapped_column(String(300))
     category: Mapped[str] = mapped_column(String(60))
     description: Mapped[str] = mapped_column(Text, default="")
@@ -566,6 +598,9 @@ class Report(IdMixin, Base):
     assessment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assessments.id", ondelete="CASCADE"), index=True)
     format: Mapped[str] = mapped_column(String(10))
     status: Mapped[str] = mapped_column(String(20), default="ready")
+    assessment_mode: Mapped[str] = mapped_column(String(30), default="authorized_full",
+                                                 server_default="authorized_full")
+    knowledge_mode: Mapped[str] = mapped_column(String(20), default="black_box", server_default="black_box")
     storage_key: Mapped[str] = mapped_column(String(500), default="")
     sha256: Mapped[str] = mapped_column(String(64), default="")
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
