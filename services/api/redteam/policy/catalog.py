@@ -74,6 +74,30 @@ CATEGORIES: dict[str, Category] = {
                  ("WSTG-INPV",)),
         Category("evidence.screenshot", "Browser evidence capture", Mode.passive, ("web_application",),
                  "Playwright screenshots of in-scope pages for evidence.", ()),
+        # Public intelligence: ordinary public requests or public data sources only (usable in both modes).
+        Category("public.dns", "Public DNS intelligence", Mode.passive, ("web_application", "api"),
+                 "Resolve public DNS records (A/AAAA/CNAME/MX/NS/TXT/CAA) and email-authentication policy.",
+                 ("WSTG-INFO-02",)),
+        Category("public.tls", "TLS configuration", Mode.passive, ("web_application", "api"),
+                 "One standard TLS handshake: negotiated protocol, certificate validity, hostname and expiry.",
+                 ("WSTG-CRYP-01",)),
+        Category("public.ct", "Certificate transparency intelligence", Mode.passive, ("web_application", "api"),
+                 "Public certificate-transparency logs for related hostnames. The target is not contacted; "
+                 "discovered hostnames are recorded, never scanned.", ("WSTG-INFO-04",)),
+        Category("public.js_assets", "Public JavaScript analysis", Mode.passive, ("web_application",),
+                 "Fetch JavaScript linked from public pages: library versions, referenced endpoints, source-map "
+                 "references and credential-pattern indicators (values are never stored).", ("WSTG-INFO-05",)),
+        Category("public.exposure_indicators", "Public exposure indicators", Mode.passive,
+                 ("web_application", "api"),
+                 "Record sensitive-looking resources referenced by public pages, robots.txt or sitemaps "
+                 "without requesting them.", ("WSTG-CONF-04",)),
+        Category("intel.advisories", "Public advisory correlation", Mode.passive, ("web_application", "api"),
+                 "Correlate fingerprinted component versions with public vulnerability advisories (OSV).",
+                 ("OWASP A06:2021",)),
+        Category("infra.network", "Network service & port exposure", Mode.safe_active, ("web_application", "api"),
+                 "Enumerate open TCP services and versions on authorized ports of the target host (active, "
+                 "non-destructive). Only ports in the authorized scope are probed.",
+                 ("WSTG-INFO-06", "WSTG-CONF-01")),
     ]
 }
 
