@@ -15,8 +15,8 @@ from redteam.api.deps import (
     OrgContext,
     Principal,
     client_ip,
+    enforce,
     get_db,
-    limiter,
     principal,
     principal_pre_mfa,
     require,
@@ -70,8 +70,7 @@ def _slug(name: str) -> str:
 
 @router.post("/register", response_model=MeOut, status_code=201)
 def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)) -> MeOut:
-    if not limiter.hit(f"register:{client_ip(request)}", 10, 3600):
-        raise HTTPException(429, "too many registrations from this address")
+    enforce(f"register:{client_ip(request)}", 10, 3600, "too many registrations from this address")
     problems = password_problems(body.password, body.email)
     if problems:
         raise HTTPException(422, "password " + "; ".join(problems))
@@ -95,8 +94,8 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)) -> MeOut:
     ip = client_ip(request)
     email = body.email.lower()
-    if not limiter.hit(f"login-ip:{ip}", 30, 300) or not limiter.hit(f"login-email:{email}", 10, 300):
-        raise HTTPException(429, "too many login attempts; try again later")
+    enforce(f"login-ip:{ip}", 30, 300, "too many login attempts; try again later")
+    enforce(f"login-email:{email}", 10, 300, "too many login attempts; try again later")
     user = db.execute(select(User).where(func.lower(User.email) == email)).scalar_one_or_none()
     s = get_settings()
     now = utcnow()
@@ -127,8 +126,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
 @router.post("/mfa/verify", response_model=MeOut)
 def mfa_verify(body: MfaCodeIn, request: Request, response: Response, p: Principal = Depends(principal_pre_mfa),
                db: Session = Depends(get_db)) -> MeOut:
-    if not limiter.hit(f"mfa:{p.user.id}", 10, 300):
-        raise HTTPException(429, "too many attempts")
+    enforce(f"mfa:{p.user.id}", 10, 300, "too many attempts")
     if not p.user.mfa_enabled or not p.user.mfa_secret_enc:
         raise HTTPException(400, "MFA not enabled")
     secret = decrypt(p.user.mfa_secret_enc, purpose=MFA_PURPOSE, aad=str(p.user.id).encode()).decode()
