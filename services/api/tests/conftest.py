@@ -44,15 +44,12 @@ def _prepare_db() -> None:
     if engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
         return
-    with engine.connect() as conn:
-        exists = conn.execute(text("SELECT to_regclass('public.alembic_version')")).scalar()
-    if not exists:
-        from alembic import command
-        from alembic.config import Config
+    from alembic import command
+    from alembic.config import Config
 
-        cfg = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
-        cfg.set_main_option("script_location", os.path.join(os.path.dirname(__file__), "..", "alembic"))
-        command.upgrade(cfg, "head")
+    cfg = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
+    cfg.set_main_option("script_location", os.path.join(os.path.dirname(__file__), "..", "alembic"))
+    command.upgrade(cfg, "head")  # idempotent: applies only migrations the test database does not have yet
 
 
 _prepare_db()
