@@ -6,6 +6,7 @@ from typing import Any
 
 from redteam.integrations.registry import ToolRegistry
 from redteam.policy.catalog import CATEGORIES, Mode
+from redteam.policy.modes import BLACK_BOX_FORBIDDEN_PARAMS, combination_problems, knowledge_violations
 from redteam.scope.guard import ScopeGuard, ScopeViolation
 
 URL_TARGET_TYPES = ("web_application", "api")
@@ -29,6 +30,22 @@ class TaskProposal:
         return f"{key}:{self.discriminator}" if self.discriminator else key
 
 
+def agent_permission_problem(agent: str, tool: str, category: str) -> str | None:
+    """Each specialist agent has its own tool registry and category permissions (AGENT_REGISTRY.md); a proposal
+    outside them is refused even if the assessment would otherwise allow it."""
+    from redteam.agents.specialists import AGENT_PERMISSIONS
+
+    perm = AGENT_PERMISSIONS.get(agent)
+    if perm is None:
+        return f"agent {agent!r} is not registered"
+    tools, categories = perm
+    if tool not in tools:
+        return f"{agent} agent is not permitted to use {tool}"
+    if category not in categories:
+        return f"{agent} agent is not permitted to run {category}"
+    return None
+
+
 @dataclass
 class PolicyDecision:
     allowed: bool
@@ -42,7 +59,8 @@ class PolicyDecision:
 
 
 def evaluate(p: TaskProposal, *, guard: ScopeGuard, registry: ToolRegistry, assessment_categories: list[str],
-             identity_count: int, environment: str, tool_health: dict[str, bool]) -> PolicyDecision:
+             identity_count: int, environment: str, tool_health: dict[str, bool],
+             knowledge_mode: str | None = None) -> PolicyDecision:
     reasons: list[str] = []
     try:
         adapter = registry.get(p.tool)
@@ -58,9 +76,25 @@ def evaluate(p: TaskProposal, *, guard: ScopeGuard, registry: ToolRegistry, asse
     try:
         guard.check_active()
         guard.check_category(p.category)
+        # The operating mode comes from the signed scope, never from the proposal or the client.
+        guard.check_task_mode(category=p.category, tool=p.tool, identity_count=identity_count,
+                              test_mode=cat.mode.value)
         asset = guard.asset(p.asset_id)
     except ScopeViolation as exc:
         return PolicyDecision(False, False, [exc.reason])
+    if knowledge_mode is not None:
+        problems = combination_problems(guard.snapshot.assessment_mode, knowledge_mode) + knowledge_violations(
+            knowledge_mode, category=p.category, identity_count=identity_count)
+        if problems:
+            return PolicyDecision(False, False, problems)
+    agent_problem = agent_permission_problem(p.agent, p.tool, p.category)
+    if agent_problem:
+        return PolicyDecision(False, False, [agent_problem])
+    if guard.is_black_box:
+        forbidden = sorted(k for k in p.params if k in BLACK_BOX_FORBIDDEN_PARAMS)
+        if forbidden:
+            return PolicyDecision(False, False, [f"parameters {', '.join(forbidden)} are not permitted in "
+                                                 "External Discovery mode"])
     if asset["type"] not in cat.target_types or asset["type"] not in adapter.metadata.target_types:
         return PolicyDecision(False, False, [f"{p.category} does not apply to {asset['type']} assets"])
     if asset["type"] in URL_TARGET_TYPES:
