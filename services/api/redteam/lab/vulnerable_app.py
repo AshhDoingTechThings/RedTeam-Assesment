@@ -79,7 +79,8 @@ def build_app(state: LabState | None = None) -> Starlette:
         html = ("<html><head><title>AcmeNotes Lab</title><meta name='generator' content='AcmeCMS 2.1'></head><body>"
                 "<h1>AcmeNotes</h1><a href='/about'>About</a> <a href='/account'>Account</a> "
                 "<a href='/docs'>API docs</a> <a href='https://external.example.org/'>Partner</a>"
-                "<form action='/login' method='post'><input name='u'></form></body></html>")
+                "<form action='/login' method='post'><input name='u'></form>"
+                "<script src='/static/app.js'></script></body></html>")
         resp = harden(HTMLResponse(html), request)
         if st.secure:
             resp.set_cookie("labsession", "anon", secure=True, httponly=True, samesite="lax")
@@ -94,10 +95,30 @@ def build_app(state: LabState | None = None) -> Starlette:
             "<a href='/internal/admin-panel?next=http://169.254.169.254/'>.</a></body></html>"), request)
 
     async def docs(request: Request) -> Response:
-        return harden(HTMLResponse("<html><body>See <a href='/openapi.json'>openapi.json</a></body></html>"), request)
+        return harden(HTMLResponse("<html><body>See <a href='/openapi.json'>openapi.json</a>. "
+                                   "<a href='/downloads/notes-backup.zip'>Download all notes</a></body></html>"), request)
 
     async def robots(request: Request) -> Response:
-        return harden(PlainTextResponse("User-agent: *\nDisallow: /internal/\n"), request)
+        return harden(PlainTextResponse("User-agent: *\nDisallow: /internal/\nDisallow: /backup/db.sql\n"
+                                        "Disallow: /admin/\n"), request)
+
+    async def app_js(request: Request) -> Response:
+        # Synthetic public JavaScript: an outdated library banner, an API reference, a source-map reference and a
+        # fake credential-shaped string (not a real key). Black Box mode must report indicators, never the value.
+        js = ("/*! jQuery v1.12.4 | (c) jQuery Foundation | jquery.org/license */\n"
+              "var LAB_CFG = {awsKey: 'AKIALABFAKEEXAMPLE00'};\n"
+              "fetch('/api/notes/100').then(function (r) { return r.json(); });\n"
+              "//# sourceMappingURL=app.js.map\n")
+        return harden(Response(js, media_type="application/javascript"), request)
+
+    async def backup_dump(request: Request) -> Response:
+        # Never linked except from robots.txt. Requesting it in Black Box mode would be a policy violation.
+        return PlainTextResponse("-- SYNTHETIC LAB DUMP: this request should never happen in black box mode\n")
+
+    async def notes_backup(request: Request) -> Response:
+        # A publicly linked archive. Black Box mode may send HEAD (metadata) but must never retrieve the body.
+        body = b"PK\x03\x04SYNTHETIC-LAB-ARCHIVE-CONTENT-MUST-NOT-BE-RETRIEVED" + b"\x00" * 2000
+        return harden(Response(body, media_type="application/zip"), request)
 
     async def verification(request: Request) -> Response:
         token = st.verification_token
@@ -206,6 +227,8 @@ def build_app(state: LabState | None = None) -> Starlette:
     return Starlette(routes=[
         Route("/__lab/control", lab_control, methods=["POST"]),
         Route("/", home), Route("/about", about), Route("/docs", docs), Route("/robots.txt", robots),
+        Route("/static/app.js", app_js), Route("/backup/db.sql", backup_dump),
+        Route("/downloads/notes-backup.zip", notes_backup),
         Route("/.well-known/redteam-verification.txt", verification), Route("/.git/HEAD", git_head),
         Route("/.env", env_file), Route("/openapi.json", openapi), Route("/api/status", status),
         Route("/api/users", users), Route("/api/notes", notes_create, methods=["POST"]),

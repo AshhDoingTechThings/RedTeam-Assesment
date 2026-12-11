@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     llm_max_untrusted_chars: int = 4000
 
     # Platform-wide safety rails
+    public_intel_external_lookups: bool = True  # crt.sh certificate transparency and OSV advisory queries
+    ct_log_url: str = "https://crt.sh"
+    osv_api_url: str = "https://api.osv.dev"
     allow_private_targets_globally: bool = False  # never true in production; private targets need per-policy CIDRs
     dns_timeout_seconds: float = 5.0
 
