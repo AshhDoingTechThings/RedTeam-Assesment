@@ -4,6 +4,7 @@
   tools           show the integration status of every tool adapter (health checks)
   verify-audit    verify the tamper-evident audit chain of every organization
   api             run the API server (development)
+  gen-job-key     create an Ed25519 scanner-job signing key pair (private key written to a 0600 file)
 """
 from __future__ import annotations
 
@@ -65,6 +66,18 @@ def _api(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gen_job_key(args: argparse.Namespace) -> int:
+    from redteam.security.signing import generate_keypair
+
+    private, public = generate_keypair()
+    fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"RT_JOB_SIGNING_KEY={private}\nRT_JOB_SIGNING_KEY_ID={args.kid}\n")
+    print(json.dumps({"key_id": args.kid, "private_key_file": args.out,
+                      "scanner_setting": {"RT_JOB_VERIFY_KEYS": {args.kid: public}}}, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="redteam")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -74,9 +87,12 @@ def main(argv: list[str] | None = None) -> int:
     api = sub.add_parser("api")
     api.add_argument("--host", default="127.0.0.1")
     api.add_argument("--port", type=int, default=8000)
+    gk = sub.add_parser("gen-job-key")
+    gk.add_argument("--kid", required=True, help="key identifier, e.g. job-2026-12")
+    gk.add_argument("--out", required=True, help="new file for the private key (refuses to overwrite)")
     args = parser.parse_args(argv)
     handlers = {"migrate": _migrate, "tools": _tools, "verify-audit": _verify_audit,
-                "api": lambda: _api(args)}
+                "api": lambda: _api(args), "gen-job-key": lambda: _gen_job_key(args)}
     return handlers[args.cmd]()
 
 
