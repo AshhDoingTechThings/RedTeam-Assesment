@@ -1,7 +1,7 @@
 "use client";
 import {
   Activity, BadgeCheck, Bell, Bot, Boxes, Building2, Cloud, Database, Eye, FileText, FolderKanban, GitBranch,
-  KeyRound, LayoutDashboard, LogOut, Network, Plug, Radar, ScrollText, Settings, ShieldHalf, Swords, Webhook, Wrench,
+  KeyRound, LayoutDashboard, LogOut, MonitorDot, Network, Plug, Radar, ScrollText, Settings, ShieldHalf, Swords, Webhook, Wrench,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -21,6 +21,7 @@ export const NAV: { section: string; items: NavItem[] }[] = [
     { href: "/projects", label: "Projects", icon: FolderKanban },
     { href: "/assets", label: "Assets", icon: Boxes },
     { href: "/operations", label: "Red Team Operations", icon: Swords },
+    { href: "/operator", label: "Operator Console", icon: MonitorDot },
     { href: "/agents", label: "AI Agents", icon: Bot },
   ] },
   { section: "Intelligence", items: [

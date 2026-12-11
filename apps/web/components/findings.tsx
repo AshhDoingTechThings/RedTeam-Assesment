@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { RecordModeBadges } from "@/components/modes";
 import { Badge, Card, CardHeader, Empty, ErrorBox, Mono, Select, SeverityBadge, Spinner, StatusBadge, Table, Td, Th, Tr, VerificationBadge, fmtAgo } from "@/components/ui";
 import { orgPath } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
@@ -28,7 +29,7 @@ export function FindingsTable({ findings, compact }: { findings: Finding[]; comp
             <p className="text-[11.5px] text-ink-3">{f.category} · <Mono className="break-all">{f.endpoint}</Mono>{f.cwe && ` · ${f.cwe}`}{f.occurrences > 1 && ` · ${f.occurrences}×`}</p>
           </Td>
           <Td><SeverityBadge severity={f.severity} /><p className="mt-0.5 text-[11px] tabular-nums text-ink-3">CVSS {f.cvss_score.toFixed(1)}</p></Td>
-          <Td><VerificationBadge value={f.verification} /></Td>
+          <Td><VerificationBadge value={f.verification} />{f.assessment_mode && <div className="mt-1"><RecordModeBadges mode={f.assessment_mode} knowledge={f.knowledge_mode} /></div>}</Td>
           {!compact && <Td className="capitalize">{f.confidence}</Td>}
           <Td><StatusBadge status={f.status} />{f.retest_result && <Badge tone="violet" className="ml-1">retest: {f.retest_result}</Badge>}</Td>
           {!compact && <Td className="text-[11.5px]">{exposureLabel(f.exposure_class)}</Td>}

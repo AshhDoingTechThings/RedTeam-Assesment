@@ -4,6 +4,7 @@ import { useParams } from "next/navigation";
 import { useState } from "react";
 import { EvidenceViewer } from "@/components/evidence";
 import { exposureLabel } from "@/components/findings";
+import { RecordModeBadges } from "@/components/modes";
 import { Button, Card, CardBody, CardHeader, ErrorBox, Field, KV, Mono, Notice, PageHeader, Select, SeverityBadge, Spinner, StatusBadge, Textarea, VerificationBadge, fmtDate } from "@/components/ui";
 import { api, orgPath } from "@/lib/api";
 import { useAction, useApi } from "@/lib/hooks";
@@ -26,7 +27,7 @@ export default function FindingPage() {
   return (
     <>
       <PageHeader title={f.title} subtitle={<>{f.category} · first seen {fmtDate(f.first_seen)} · last seen {fmtDate(f.last_seen)} · {f.occurrences} occurrence(s)</>}
-        actions={<><SeverityBadge severity={f.severity} /><VerificationBadge value={f.verification} /><StatusBadge status={f.status} /></>} />
+        actions={<><RecordModeBadges mode={f.assessment_mode} knowledge={f.knowledge_mode} /><SeverityBadge severity={f.severity} /><VerificationBadge value={f.verification} /><StatusBadge status={f.status} /></>} />
       {f.verification === "suspected" && <div className="mb-3"><Notice tone="amber">Suspected: an indicator was observed but exploitation was not proven. Treat as a lead requiring confirmation, not as a successful exploit.</Notice></div>}
       <div className="grid gap-4 xl:grid-cols-3">
         <div className="space-y-4 xl:col-span-2">

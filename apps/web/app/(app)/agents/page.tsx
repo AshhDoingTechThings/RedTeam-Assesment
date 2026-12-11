@@ -1,11 +1,12 @@
 "use client";
 import { Bot } from "lucide-react";
 import Link from "next/link";
-import { Badge, Card, CardBody, CardHeader, PageHeader, Spinner, StatusBadge, Table, Td, Th, Tr, fmtAgo } from "@/components/ui";
+import { Badge, Card, CardBody, CardHeader, Mono, PageHeader, Spinner, StatusBadge, Table, Td, Th, Tr, fmtAgo } from "@/components/ui";
 import { orgPath } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { useSession } from "@/lib/session";
-import type { Agent, AgentRun } from "@/lib/types";
+import type { Agent, AgentRun, KnowledgeMode } from "@/lib/types";
+import { KNOWLEDGE_LABEL } from "@/lib/types";
 
 export default function AgentsPage() {
   const { orgId } = useSession();
@@ -13,15 +14,32 @@ export default function AgentsPage() {
   const runs = useApi<AgentRun[]>(orgPath(orgId, "/agent-runs"), { poll: 10000 });
   return (
     <>
-      <PageHeader title="AI Agents" subtitle="Agents propose typed tasks; the policy engine authorizes them. Agents never execute commands, see raw credentials, or expand scope. Target content reaches the model only as fenced, untrusted data." />
+      <PageHeader title="AI Agents" subtitle="The Chief agent and its specialists. Each agent has a fixed tool registry and per-category permission policy; the policy engine refuses anything outside it, and agents cannot grant themselves permissions. Agents propose typed tasks; the policy engine authorizes them. Agents never execute commands, see raw credentials, or expand scope. Target content reaches the model only as fenced, untrusted data." />
       {agents.loading ? <Spinner /> : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {(agents.data ?? []).map((a) => (
             <Card key={a.key}>
               <CardBody>
-                <div className="flex items-center gap-2"><Bot className="h-4 w-4 text-accent" /><p className="font-medium text-ink">{a.name}</p></div>
+                <div className="flex items-center gap-2">
+                  <Bot className="h-4 w-4 text-accent" /><p className="font-medium text-ink">{a.name}</p>
+                  {a.kind && <Badge tone={a.kind === "analysis" ? "violet" : "blue"} className="ml-auto">{a.kind}</Badge>}
+                </div>
                 <p className="mt-1.5 text-[12px] text-ink-2">{a.description}</p>
-                <div className="mt-2 flex flex-wrap gap-1">{a.categories.map((c) => <Badge key={c}>{c}</Badge>)}</div>
+                {a.key !== "chief" && (
+                  <div className="mt-2 space-y-1.5 text-[11.5px]">
+                    <p className="text-ink-3">Tools: {a.tools?.length ? a.tools.map((t) => <Mono key={t} className="mr-1">{t}</Mono>) : <span>none (works on stored findings and evidence only)</span>}</p>
+                    {a.categories.length > 0 && (
+                      <Table>
+                        <thead><tr><Th>Category</Th><Th>Min. knowledge</Th><Th>External Discovery</Th></tr></thead>
+                        <tbody>{a.categories.map((c) => {
+                          const p = a.permissions?.[c];
+                          return (
+                            <Tr key={c}><Td><Mono>{c}</Mono></Td>
+                              <Td>{p ? KNOWLEDGE_LABEL[p.min_knowledge as KnowledgeMode] ?? p.min_knowledge : "—"}</Td>
+                              <Td>{p?.external_discovery ? <Badge tone="green">allowed</Badge> : <Badge>authorized only</Badge>}</Td></Tr>);
+                        })}</tbody>
+                      </Table>)}
+                  </div>)}
               </CardBody>
             </Card>))}
         </div>

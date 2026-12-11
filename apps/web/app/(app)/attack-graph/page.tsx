@@ -3,11 +3,12 @@ import { Background, Controls, MarkerType, ReactFlow, type Edge, type Node } fro
 import "@xyflow/react/dist/style.css";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
+import { AttackPathsPanel } from "@/components/attack-paths";
 import { Card, CardHeader, Empty, ErrorBox, PageHeader, Select, Spinner } from "@/components/ui";
 import { orgPath } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { useSession } from "@/lib/session";
-import type { GraphNode, Project } from "@/lib/types";
+import type { Assessment, GraphNode, Project } from "@/lib/types";
 
 const COLUMN: Record<GraphNode["type"], number> = { source: 0, asset: 300, finding: 640, impact: 1020 };
 const BORDER: Record<string, string> = { critical: "#ef4444", high: "#f18a59", medium: "#fbb315", low: "#338ced", info: "#6b7a96" };
@@ -36,6 +37,13 @@ export default function AttackGraphPage() {
   const { orgId } = useSession();
   const projects = useApi<Project[]>(orgPath(orgId, "/projects"));
   const [projectId, setProjectId] = useState("");
+  const [assessmentId, setAssessmentId] = useState("");
+  const assessments = useApi<Assessment[]>(orgPath(orgId, "/assessments"));
+  const projectRuns = (assessments.data ?? []).filter((a) => a.project_id === projectId);
+  useEffect(() => {
+    const runs = (assessments.data ?? []).filter((a) => a.project_id === projectId);
+    setAssessmentId(runs.find((a) => a.status === "completed")?.id ?? runs[0]?.id ?? "");
+  }, [projectId, assessments.data]);
   useEffect(() => { if (!projectId && projects.data?.length) setProjectId(projects.data[0].id); }, [projects.data, projectId]);
   const graph = useApi<{ nodes: GraphNode[]; edges: { source: string; target: string; label: string }[] }>(
     projectId ? orgPath(orgId, `/attack-graph?project_id=${projectId}`) : null);
@@ -84,6 +92,15 @@ export default function AttackGraphPage() {
           </div>
         )}
       </Card>
+      <div className="mt-4">
+        <Card className="mb-3">
+          <CardHeader title="Verified vs hypothetical paths" subtitle="Per assessment: entry point → authentication boundary → weakness → data or control failure. Risk is scored from verified evidence only."
+            actions={<Select className="w-72" value={assessmentId} onChange={(e) => setAssessmentId(e.target.value)}>
+              <option value="">Select an assessment</option>
+              {projectRuns.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.status})</option>)}</Select>} />
+        </Card>
+        {assessmentId && <AttackPathsPanel key={assessmentId} assessmentId={assessmentId} live={false} />}
+      </div>
     </>
   );
 }

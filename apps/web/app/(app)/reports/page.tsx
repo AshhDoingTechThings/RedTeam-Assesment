@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import { RecordModeBadges } from "@/components/modes";
 import { Badge, Button, Card, CardHeader, Empty, ErrorBox, Mono, PageHeader, Select, Spinner, Table, Td, Th, Tr, fmtBytes, fmtDate } from "@/components/ui";
 import { api, orgPath } from "@/lib/api";
 import { useAction, useApi } from "@/lib/hooks";
@@ -35,10 +36,10 @@ export default function ReportsPage() {
         <CardHeader title="Generated reports" subtitle="Stored encrypted; the SHA-256 lets recipients verify the file they received." />
         {reports.loading ? <Spinner /> : !reports.data?.length ? <div className="p-4"><Empty title="No reports yet" /></div> : (
           <Table>
-            <thead><tr><Th>Assessment</Th><Th>Format</Th><Th>SHA-256</Th><Th>Size</Th><Th>Generated</Th><Th /></tr></thead>
+            <thead><tr><Th>Assessment</Th><Th>Mode</Th><Th>Format</Th><Th>SHA-256</Th><Th>Size</Th><Th>Generated</Th><Th /></tr></thead>
             <tbody>{reports.data.map((r) => (
               <Tr key={r.id}>
-                <Td className="text-ink">{aname(r.assessment_id)}</Td><Td><Badge>{r.format.toUpperCase()}</Badge></Td>
+                <Td className="text-ink">{aname(r.assessment_id)}</Td><Td><RecordModeBadges mode={r.assessment_mode} knowledge={r.knowledge_mode} /></Td><Td><Badge>{r.format.toUpperCase()}</Badge></Td>
                 <Td><Mono>{r.sha256.slice(0, 24)}…</Mono></Td><Td className="tabular-nums">{fmtBytes(r.size_bytes)}</Td><Td>{fmtDate(r.created_at)}</Td>
                 <Td className="text-right"><a className="text-accent hover:underline" href={orgPath(orgId, `/reports/${r.id}/download`)}>Download</a></Td>
               </Tr>))}
