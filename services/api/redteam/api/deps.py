@@ -2,19 +2,17 @@
 from __future__ import annotations
 
 import ipaddress
-import time
 import uuid
-from collections import defaultdict, deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from threading import Lock
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from redteam.config import get_settings
+from redteam.coord import limiter
 from redteam.db.base import session_factory, set_tenant_context, utcnow
 from redteam.db.models import Membership, User, UserSession
 from redteam.security.crypto import hash_token
@@ -98,7 +96,9 @@ def current_session(request: Request, db: Session = Depends(get_db), *, require_
 
 
 def principal(request: Request, db: Session = Depends(get_db)) -> Principal:
-    return current_session(request, db)
+    p = current_session(request, db)
+    enforce(f"user:{p.user.id}", get_settings().rate_limit_user_per_minute, 60)
+    return p
 
 
 def principal_pre_mfa(request: Request, db: Session = Depends(get_db)) -> Principal:
@@ -128,6 +128,7 @@ def org_context(org_id: uuid.UUID, p: Principal = Depends(principal), db: Sessio
         # Same response as a missing organization: never confirm existence of other tenants.
         raise HTTPException(status.HTTP_404_NOT_FOUND, "organization not found")
     set_tenant_context(db, org_id)
+    enforce(f"org:{org_id}", get_settings().rate_limit_org_per_minute, 60, "organization rate limit exceeded")
     return OrgContext(principal=p, org_id=org_id, role=m.role.name, permissions=role_permissions(m.role.name))
 
 
@@ -139,28 +140,11 @@ def require(perm: str):
     return dep
 
 
-class SlidingWindowLimiter:
-    """Per-key sliding window limiter (in-process; put a shared limiter at the ingress for multi-replica)."""
-
-    def __init__(self) -> None:
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = Lock()
-
-    def hit(self, key: str, limit: int, window_s: float) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            q = self._hits[key]
-            while q and q[0] <= now - window_s:
-                q.popleft()
-            if len(q) >= limit:
-                return False
-            q.append(now)
-            if len(self._hits) > 100_000:
-                self._hits.clear()
-            return True
-
-
-limiter = SlidingWindowLimiter()
+def enforce(key: str, limit: int, window_s: float, detail: str = "rate limit exceeded") -> None:
+    """Shared (Redis-backed) rate limit; raises 429 with Retry-After when exceeded."""
+    d = limiter.check(key, limit, window_s)
+    if not d.allowed:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, detail, headers={"Retry-After": str(d.retry_after)})
 
 
 def get_or_404(db: Session, model, obj_id: uuid.UUID, org_id: uuid.UUID):

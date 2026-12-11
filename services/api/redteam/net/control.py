@@ -2,6 +2,7 @@
 and adaptive per-target rate limiting."""
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -82,7 +83,10 @@ class RateController:
     Also caps concurrent in-flight requests per target."""
 
     def __init__(self, rps: float, concurrency: int, *, sleep: Callable[[float], None] = time.sleep,
-                 cancel_check: Callable[[], bool] | None = None):
+                 cancel_check: Callable[[], bool] | None = None, shared_key: str | None = None):
+        """``shared_key`` (normally the target host) makes the rate and any 429 cooldown apply across every
+        worker process scanning that target, through Redis (see redteam.coord)."""
+        self.shared_key = shared_key
         self.max_rps = max(0.1, float(rps))
         self.rps = self.max_rps
         self._sem = threading.BoundedSemaphore(max(1, concurrency))
@@ -112,9 +116,23 @@ class RateController:
                 self._next = max(now, self._next) + 1.0 / self.rps
             if wait:
                 self._interruptible_sleep(wait)
+            if self.shared_key:
+                self._shared_gate()
         except BaseException:
             self._sem.release()
             raise
+
+    def _shared_gate(self) -> None:
+        from redteam.coord import cooldowns, limiter
+
+        while True:
+            pause = cooldowns.remaining(f"target:{self.shared_key}")
+            if pause > 0:
+                self._interruptible_sleep(min(pause, 30.0))
+                continue
+            if limiter.hit(f"target:{self.shared_key}", max(1, math.ceil(self.max_rps)), 1.0):
+                return
+            self._interruptible_sleep(0.2)
 
     def release(self) -> None:
         self._sem.release()
@@ -130,4 +148,8 @@ class RateController:
 
     def backoff(self, attempt: int, retry_after: float | None) -> None:
         delay = retry_after if retry_after is not None else min(60.0, 2.0 ** attempt)
+        if self.shared_key:
+            from redteam.coord import cooldowns
+
+            cooldowns.set(f"target:{self.shared_key}", min(delay, 120.0))
         self._interruptible_sleep(min(delay, 120.0))

@@ -11,9 +11,10 @@ from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 
-from redteam.api.deps import client_ip, limiter
+from redteam.api.deps import client_ip
 from redteam.api.routers import assessments, auth, findings, platform, projects
 from redteam.config import get_settings
+from redteam.coord import limiter, require_redis
 from redteam.db.base import session_factory, system_session
 from redteam.observability import HTTP_LATENCY, HTTP_REQUESTS, configure_logging, configure_tracing
 from redteam.services.seed import seed_rbac
@@ -37,6 +38,7 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    require_redis()  # shared rate limits and replay protection are mandatory outside development
     if settings.environment in ("staging", "production"):
         configure_logging()
     app = FastAPI(title="RED TEAM AI API", version="0.1.0", lifespan=lifespan,
@@ -48,9 +50,11 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def gateway(request: Request, call_next):
-        if request.url.path.startswith("/api/") and not limiter.hit(
-                f"api:{client_ip(request)}", settings.api_rate_limit_per_minute, 60):
-            return JSONResponse({"detail": "rate limit exceeded"}, status_code=429, headers={"Retry-After": "60"})
+        if request.url.path.startswith("/api/"):
+            d = limiter.check(f"api:{client_ip(request)}", settings.api_rate_limit_per_minute, 60)
+            if not d.allowed:
+                return JSONResponse({"detail": "rate limit exceeded"}, status_code=429,
+                                    headers={"Retry-After": str(d.retry_after)})
         if int(request.headers.get("content-length") or 0) > 2 * 1024 * 1024:
             return JSONResponse({"detail": "request body too large"}, status_code=413)
         started = time.perf_counter()
