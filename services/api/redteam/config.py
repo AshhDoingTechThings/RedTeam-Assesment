@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     login_max_failures: int = 5
     login_lockout_minutes: int = 15
     api_rate_limit_per_minute: int = 300
+    rate_limit_user_per_minute: int = 600
+    rate_limit_org_per_minute: int = 3000
     # Reverse proxies (web portal, ingress) whose X-Forwarded-For is trusted for client-IP attribution.
     # Empty: X-Forwarded-For is ignored and the TCP peer address is used.
     trusted_proxy_cidrs: list[str] = Field(default_factory=list)
