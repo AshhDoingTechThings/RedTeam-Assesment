@@ -21,10 +21,20 @@ from redteam.db.models import (
     Organization,
     Project,
     TaskStatus,
+    TestIdentity,
     User,
 )
 from redteam.orchestrator.graph import coverage_matrix, deterministic_summary
 from redteam.policy.catalog import CATEGORIES
+from redteam.policy.modes import (
+    KNOWLEDGE_LABELS,
+    SCOPE_LABELS,
+    AssessmentMode,
+    KnowledgeMode,
+    parse_knowledge,
+    parse_mode,
+    parse_scope,
+)
 from redteam.services.authorization import verify_record
 
 SEV_ORDER = ["critical", "high", "medium", "low", "info"]
@@ -50,8 +60,11 @@ def build_report(db: Session, assessment_id: uuid.UUID) -> dict[str, Any]:
     a = db.get(Assessment, assessment_id)
     project = db.get(Project, a.project_id)
     org = db.get(Organization, a.org_id)
-    auth = db.get(Authorization, a.authorization_id)
-    responsible = db.get(User, auth.responsible_user_id)
+    mode = parse_mode(a.assessment_mode)
+    black_box = mode == AssessmentMode.external_black_box
+    auth = None if black_box else db.get(Authorization, a.authorization_id)
+    responsible = db.get(User, auth.responsible_user_id if auth else a.requested_by) if (auth or a.requested_by) \
+        else None
     run = db.execute(select(AgentRun).where(AgentRun.assessment_id == a.id)
                      .order_by(AgentRun.started_at.desc())).scalars().first()
     tasks = db.execute(select(AgentTask).where(AgentTask.assessment_id == a.id)
@@ -104,11 +117,33 @@ def build_report(db: Session, assessment_id: uuid.UUID) -> dict[str, Any]:
                 "findings": [f for f in fds if f["category"] in cats],
                 "selected": any(c in a.categories for c in cats)}
 
-    snap = auth.scope_snapshot
+    snap = (a.scope_context or {}).get("scope_snapshot", {}) if black_box else auth.scope_snapshot
+    exposure = exposure_summary(fds)
+    knowledge = parse_knowledge(a.knowledge_mode)
+    scope = parse_scope(a.authorization_scope or a.assessment_mode)
+    mode_info = {"key": mode.value, "authorization_scope": scope.value, "knowledge_mode": knowledge.value,
+                 "label": f"{SCOPE_LABELS[scope]} · {KNOWLEDGE_LABELS[knowledge]}",
+                 "description": MODE_DESCRIPTIONS[mode] + " " + KNOWLEDGE_DESCRIPTIONS[knowledge]}
+    if black_box:
+        authorization = None
+        mode_sections: dict[str, Any] = {"black_box": _black_box_sections(a, fds, surface, snap, db, responsible)}
+        title = f"External Discovery (Black Box) Attack Surface Report - {a.name}"
+    else:
+        authorization = {"id": str(auth.id), "responsible": responsible.full_name or responsible.email,
+                         "statement": auth.statement, "valid_from": auth.valid_from.isoformat(),
+                         "expires_at": auth.expires_at.isoformat(), "record_hash": auth.record_hash,
+                         "signature_valid": verify_record(auth),
+                         "revoked_at": auth.revoked_at.isoformat() if auth.revoked_at else None}
+        mode_sections = {"full": _full_sections(db, a, fds, tasks)}
+        title = f"Security Assessment Report - {a.name}"
     return {
-        "meta": {"report_version": "1.0", "generated_at": utcnow().isoformat(), "platform": get_settings().app_name,
-                 "classification": "CONFIDENTIAL"},
-        "cover": {"title": f"Security Assessment Report - {a.name}", "organization": org.name,
+        "meta": {"report_version": "1.2", "generated_at": utcnow().isoformat(), "platform": get_settings().app_name,
+                 "classification": "CONFIDENTIAL", "assessment_mode": mode.value,
+                 "authorization_scope": scope.value, "knowledge_mode": knowledge.value},
+        "assessment_mode": mode_info,
+        "exposure_summary": exposure,
+        **mode_sections,
+        "cover": {"title": title, "assessment_mode": mode_info["label"], "organization": org.name,
                   "project": project.name, "assessment_id": str(a.id), "status": a.status.value,
                   "started_at": a.started_at.isoformat() if a.started_at else None,
                   "completed_at": a.completed_at.isoformat() if a.completed_at else None},
@@ -121,11 +156,7 @@ def build_report(db: Session, assessment_id: uuid.UUID) -> dict[str, Any]:
                   "categories_authorized": snap.get("allowed_categories", []),
                   "rate_limit_rps": snap.get("max_requests_per_second"),
                   "request_budget": snap.get("max_requests_total"), "requests_used": a.request_count},
-        "authorization": {"id": str(auth.id), "responsible": responsible.full_name or responsible.email,
-                          "statement": auth.statement, "valid_from": auth.valid_from.isoformat(),
-                          "expires_at": auth.expires_at.isoformat(), "record_hash": auth.record_hash,
-                          "signature_valid": verify_record(auth),
-                          "revoked_at": auth.revoked_at.isoformat() if auth.revoked_at else None},
+        "authorization": authorization,
         "architecture": {
             "technologies": sorted({s.location for s in surface if s.kind == "technology"}),
             "api_specs": [s.details for s in surface if s.kind == "api_spec"],
@@ -168,10 +199,112 @@ def build_report(db: Session, assessment_id: uuid.UUID) -> dict[str, Any]:
     }
 
 
+KNOWLEDGE_DESCRIPTIONS = {
+    KnowledgeMode.black_box: "Knowledge: Black Box - no privileged information about the target's internals was "
+                             "given to the agents.",
+    KnowledgeMode.grey_box: "Knowledge: Grey Box - owner-provided test identities and documentation were used.",
+    KnowledgeMode.white_box: "Knowledge: White Box - source code and internal integration credentials were used.",
+}
+MODE_DESCRIPTIONS = {
+    AssessmentMode.external_black_box: (
+        "Public attack-surface intelligence. Ownership was not verified, so only passive, non-invasive observation "
+        "of publicly available information was performed: no authentication, no exploitation, no retrieval of "
+        "sensitive content. Every exposure listed is an indicator that requires owner-authorized validation."),
+    AssessmentMode.authorized_full: (
+        "Deep application security assessment of owner-verified assets under the signed authorization record "
+        "below, within its scope, categories, request limits and approval policy."),
+}
+CONFIRMED_CLASSES = {"confirmed_authorization_failure", "verified_synthetic_data_access"}
+CONFIG_CATEGORIES = {"web.headers", "web.cors", "public.tls", "public.dns"}
+INDICATOR_CATEGORIES = {"public.exposure_indicators", "public.js_assets", "intel.advisories"}
+
+
+def exposure_summary(fds: list[dict[str, Any]]) -> dict[str, Any]:
+    """Explicit split between confirmed exposures (impact proven with evidence) and suspected ones (indicators)."""
+    def row(f: dict[str, Any]) -> dict[str, Any]:
+        return {"id": f["id"], "title": f["title"], "endpoint": f["endpoint"], "severity": f["severity"],
+                "verification": f["verification"], "exposure_class": f["exposure_class"]}
+
+    confirmed = [row(f) for f in fds if f["verification"] == "confirmed" or f["exposure_class"] in CONFIRMED_CLASSES]
+    ids = {r["id"] for r in confirmed}
+    suspected = [row(f) for f in fds if f["id"] not in ids and (
+        f["verification"] in ("suspected", "unverified") or f["exposure_class"] == "suspected_exposure")]
+    return {"confirmed": confirmed, "suspected": suspected, "confirmed_count": len(confirmed),
+            "suspected_count": len(suspected),
+            "statement": "Confirmed exposures were proven with evidence (for example a synthetic canary record read "
+                         "by an unauthorized identity). Suspected exposures are indicators that were not "
+                         "reproduced; they are not claims of successful exploitation."}
+
+
+def _black_box_sections(a: Assessment, fds: list[dict[str, Any]], surface: list[AttackSurfaceItem],
+                        snap: dict[str, Any], db: Session, requester: User | None) -> dict[str, Any]:
+    from redteam.scope.context import guard_for_payload
+    from redteam.scope.guard import ScopeViolation
+
+    try:
+        guard_for_payload({**(a.scope_context or {}), "revoked": False}, a.assessment_mode)
+        signature_valid = True
+    except (ScopeViolation, KeyError):
+        signature_valid = False
+    by_kind: dict[str, list[AttackSurfaceItem]] = {}
+    for s in surface:
+        by_kind.setdefault(s.kind, []).append(s)
+    indicators = [f for f in fds if f["category"] in INDICATOR_CATEGORIES or f["exposure_class"] == "suspected_exposure"]
+    actions = list(dict.fromkeys(
+        [*[f"{f['title']}: {f['remediation']}" for f in fds if f["severity"] != "info"][:25], "Validate every exposure indicator in this report under an Authorized Full assessment (verify ownership " "or record documented authorization first) before treating it as a confirmed vulnerability.", "Remove sensitive paths from robots.txt and public pages; restrict them by authentication instead.", "Rotate any credential that matches a pattern reported in public JavaScript after confirming it is live."]))
+    return {
+        "context": {"target": a.target_host, "requested_by": (requester.full_name or requester.email)
+                    if requester else "", "acknowledgement": (a.scope_context or {}).get("statement", ""),
+                    "valid_from": snap.get("valid_from"), "expires_at": snap.get("expires_at"),
+                    "signature_valid": signature_valid, "ownership_verified": False,
+                    "rate_limit_rps": snap.get("max_requests_per_second"),
+                    "request_budget": snap.get("max_requests_total"), "robots_txt_respected": True},
+        "public_attack_surface": {
+            "subdomains": [{"host": s.location, "in_scope": bool(s.details.get("in_scope")), "scanned": False}
+                           for s in by_kind.get("subdomain", [])][:200],
+            "robots_disallow": [s.location for s in by_kind.get("robots_disallow", [])][:100],
+            "script_assets": [s.location for s in by_kind.get("script", []) + by_kind.get("js_asset", [])][:100]},
+        "discovered_assets": [{"kind": s.kind, "location": s.location} for s in surface][:500],
+        "technologies": sorted({s.location for s in by_kind.get("technology", [])}),
+        "public_endpoints": sorted({f"{s.method} {s.location}".strip() for s in surface
+                                    if s.kind in ("route", "api_operation", "api_spec", "api_reference")})[:300],
+        "security_configuration_findings": [f for f in fds if f["category"] in CONFIG_CATEGORIES],
+        "exposure_indicators": indicators,
+        "confidence_levels": dict(Counter(f["confidence"] for f in fds)),
+        "unverified_observations": [f for f in fds if f["verification"] in ("suspected", "unverified")],
+        "recommended_owner_actions": actions,
+    }
+
+
+def _full_sections(db: Session, a: Assessment, fds: list[dict[str, Any]], tasks: list[AgentTask]) -> dict[str, Any]:
+    idents = db.execute(select(TestIdentity).where(TestIdentity.project_id == a.project_id, TestIdentity.id.in_(
+        [uuid.UUID(i) for i in a.identity_ids] or [uuid.uuid4()]))).scalars().all()
+    return {
+        # Names and roles only: credentials never appear in reports.
+        "test_identities": [{"name": i.name, "role": i.role_label, "auth_type": i.auth_type} for i in idents],
+        "authenticated_results": [f for f in fds if f["testing_identity"] and f["testing_identity"] != "anonymous"],
+        "authorization_findings": [f for f in fds if f["category"] == "authz.access_control"],
+        "verified_synthetic_data_access": [f for f in fds if f["exposure_class"] == "verified_synthetic_data_access"
+                                           or (f["category"] == "data.exposure" and f["verification"] == "confirmed")],
+        "reproduction_evidence": [{"id": f["id"], "title": f["title"], "verification": f["verification"],
+                                   "reproduction": f["reproduction"],
+                                   "evidence": [{"kind": e["kind"], "sha256": e["sha256"]} for e in f["evidence"]]}
+                                  for f in fds if f["verification"] in ("validated", "confirmed") and f["evidence"]],
+    }
+
+
 def _limitations(a: Assessment, tasks: list[AgentTask], coverage: list[dict[str, Any]]) -> list[str]:
-    out = ["Testing was limited to the authorized scope, categories and request budget listed in this report.",
-           "Suspected findings are indicators that were not reproduced and require manual validation.",
-           "Absence of findings in a tested category is not proof that no vulnerability exists."]
+    if a.assessment_mode == AssessmentMode.external_black_box.value:
+        out = ["External Discovery (Black Box): ownership was not verified; only passive observation of public information "
+               "was performed within a server-defined scope (one host, low request budget, robots.txt honoured).",
+               "No authentication, exploitation, credential testing or retrieval of sensitive content was attempted; "
+               "sensitive locations were recorded as indicators without being requested.",
+               "Indicators are not confirmed vulnerabilities. Validate them under an Authorized Full assessment.",
+               "Absence of findings is not proof that no vulnerability exists."]
+    else:
+        out = ["Testing was limited to the authorized scope, categories and request budget listed in this report.",
+               "Suspected findings are indicators that were not reproduced and require manual validation.",
+               "Absence of findings in a tested category is not proof that no vulnerability exists."]
     for c in coverage:
         if not c["tested"]:
             out.append(f"{c['label']} was NOT tested: {'; '.join(c['reasons'][:2]) or 'no reason recorded'}.")

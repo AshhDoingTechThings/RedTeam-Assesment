@@ -66,7 +66,9 @@ def render_pdf(r: dict[str, Any]) -> bytes:
         return Paragraph(f'<font color="{SEV_COLORS.get(s, "#475569")}"><b>{escape(s.upper())}</b></font>', body)
 
     c = r["cover"]
+    mode = r["assessment_mode"]
     cover = Table([[Paragraph(escape(c["title"]), h1)],
+                   [_p(f"Mode: {mode['label']}", ParagraphStyle("cvm", parent=body, textColor=colors.white))],
                    [_p(f"{c['organization']} · {c['project']}", ParagraphStyle("cv", parent=body,
                                                                                textColor=colors.white))],
                    [_p(f"{r['meta']['classification']} · Assessment {c['assessment_id']} · status {c['status']} · "
@@ -86,6 +88,15 @@ def render_pdf(r: dict[str, Any]) -> bytes:
         ai = es["ai_narrative"]
         story += [Spacer(1, 4), _p(f"AI-generated narrative: {ai['notice']}", small), _p(ai["summary"], body)]
 
+    ex = r["exposure_summary"]
+    story += [Spacer(1, 4), Paragraph(f"Assessment mode: {escape(mode['label'])}", h3), _p(mode["description"], body),
+              Paragraph("Confirmed vs suspected exposures", h3), _p(ex["statement"], small),
+              table([["Confirmed (" + str(ex["confirmed_count"]) + ")", "Suspected / indicators ("
+                      + str(ex["suspected_count"]) + ")"],
+                     ["\n".join(x["title"] for x in ex["confirmed"]) or "None",
+                      "\n".join(f"[{x['verification']}] {x['title']}" for x in ex["suspected"][:40]) or "None"]],
+                    [85 * mm, 85 * mm])]
+
     s = r["scope"]
     story += [Paragraph("3. Assessment Scope", h2),
               table([["Field", "Value"], ["Environment", s["environment"]],
@@ -98,13 +109,30 @@ def render_pdf(r: dict[str, Any]) -> bytes:
               table([["Asset", "Type", "Identifier", "Criticality"]] +
                     [[a["name"], a["type"], a["identifier"], a["criticality"]] for a in s["assets"]])]
 
-    au = r["authorization"]
-    story += [Paragraph("4. Authorization Details", h2),
-              table([["Field", "Value"], ["Authorization", au["id"]], ["Responsible", au["responsible"]],
-                     ["Validity", f"{au['valid_from'][:19]} → {au['expires_at'][:19]}"],
-                     ["Record hash", au["record_hash"]],
-                     ["Signature", "valid" if au["signature_valid"] else "INVALID"],
-                     ["Statement", au["statement"]]], [45 * mm, 125 * mm])]
+    bb = r.get("black_box")
+    if bb:
+        cx = bb["context"]
+        story += [Paragraph("4. Black Box Context", h2),
+                  table([["Field", "Value"], ["Target", cx["target"]],
+                         ["Ownership verified", "No - passive public observation only"],
+                         ["Requested by", cx["requested_by"]],
+                         ["Validity", f"{str(cx['valid_from'])[:19]} → {str(cx['expires_at'])[:19]}"],
+                         ["Scope signature", "valid" if cx["signature_valid"] else "INVALID"],
+                         ["Rate / budget", f"{cx['rate_limit_rps']} req/s · {cx['request_budget']} requests · "
+                                           "robots.txt respected"],
+                         ["Acknowledgement", cx["acknowledgement"]]], [45 * mm, 125 * mm])]
+    else:
+        au = r["authorization"]
+        story += [Paragraph("4. Authorization Details", h2),
+                  table([["Field", "Value"], ["Authorization", au["id"]], ["Responsible", au["responsible"]],
+                         ["Validity", f"{au['valid_from'][:19]} → {au['expires_at'][:19]}"],
+                         ["Record hash", au["record_hash"]],
+                         ["Signature", "valid" if au["signature_valid"] else "INVALID"],
+                         ["Statement", au["statement"]]], [45 * mm, 125 * mm])]
+        idents = r.get("full", {}).get("test_identities", [])
+        story.append(table([["Test identity", "Role", "Auth type"]] +
+                           [[i["name"], i["role"], i["auth_type"]] for i in idents])
+                     if idents else _p("No test identities were used (unauthenticated testing only).", small))
 
     ar = r["architecture"]
     story += [Paragraph("5. Application Architecture", h2),
@@ -127,12 +155,44 @@ def render_pdf(r: dict[str, Any]) -> bytes:
               table([["Level", "Meaning"]] + [[k, v] for k, v in m["verification_levels"].items()],
                     [30 * mm, 140 * mm])]
 
-    for num, title, key in ((8, "Authentication Assessment", "authentication"),
+    def flist(items: list[dict[str, Any]], empty: str) -> None:
+        for f in items:
+            story.append(_p(f"[{f['severity'].upper()} / {f['verification']} / {f['confidence']} confidence] "
+                            f"{f['title']} - {f['endpoint']}", body))
+        if not items:
+            story.append(_p(empty, small))
+
+    if bb:
+        pas = bb["public_attack_surface"]
+        story += [Paragraph("8. Public Attack Surface", h2),
+                  _p(f"{len(pas['subdomains'])} certificate-transparency hostnames (recorded, never scanned), "
+                     f"{len(pas['robots_disallow'])} robots.txt disallow rules, {len(bb['discovered_assets'])} "
+                     "discovered assets.", body)]
+        if pas["subdomains"]:
+            story.append(table([["Hostname", "In scope", "Scanned"]] +
+                               [[d["host"], "yes" if d["in_scope"] else "no", "no"] for d in pas["subdomains"][:60]]))
+        story += [Paragraph("9. Technology Information", h2),
+                  _p(", ".join(bb["technologies"]) or "No technologies fingerprinted.", body),
+                  Paragraph("10. Public Endpoints", h2),
+                  _p("\n".join(bb["public_endpoints"][:80]) or "No public endpoints recorded.", body),
+                  Paragraph("11. Security Configuration Findings", h2)]
+        flist(bb["security_configuration_findings"], "No configuration weaknesses observed.")
+        story += [Paragraph("12. Exposure Indicators", h2),
+                  _p("Recorded from public metadata; content was not retrieved. Not confirmed vulnerabilities.", small)]
+        flist(bb["exposure_indicators"], "No exposure indicators observed.")
+        story += [Paragraph("13. Confidence Levels and Unverified Observations", h2),
+                  _p(" · ".join(f"{k}: {v}" for k, v in bb["confidence_levels"].items()) or "-", body)]
+        flist(bb["unverified_observations"], "No unverified observations.")
+        story.append(Paragraph("Recommended owner actions", h3))
+        for i, x in enumerate(bb["recommended_owner_actions"], 1):
+            story.append(_p(f"{i}. {x}", body))
+    sections = () if bb else ((8, "Authentication Assessment", "authentication"),
                             (9, "Authorization Assessment", "authorization_assessment"),
                             (10, "API Security Assessment", "api_security"),
                             (11, "Database Security Assessment", "database_security"),
                             (12, "Data Exposure Assessment", "data_exposure"),
-                            (13, "Infrastructure Assessment", "infrastructure")):
+                            (13, "Infrastructure Assessment", "infrastructure"))
+    for num, title, key in sections:
         sec = r[key]
         story.append(Paragraph(f"{num}. {title}", h2))
         if not sec["selected"]:
@@ -145,6 +205,12 @@ def render_pdf(r: dict[str, Any]) -> bytes:
         for f in sec["findings"]:
             story.append(_p(f"[{f['severity'].upper()} / {f['verification']}] {f['title']}", body))
 
+    if r.get("full"):
+        story.append(Paragraph("Authenticated assessment results", h3))
+        flist(r["full"]["authenticated_results"], "No findings from authenticated identities.")
+        story.append(Paragraph("Verified synthetic data access", h3))
+        flist(r["full"]["verified_synthetic_data_access"],
+              "No synthetic canary data was accessed by an unauthorized identity.")
     story += [PageBreak(), Paragraph("14. Vulnerability Register", h2)]
     if r["vulnerability_register"]:
         story.append(table([["Severity", "Title", "CVSS", "Verification", "Confidence"]] +

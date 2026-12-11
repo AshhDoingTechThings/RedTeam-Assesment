@@ -1,6 +1,7 @@
 """Reconnaissance engine: bounded, same-scope crawl plus well-known metadata and API specification discovery."""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from collections import deque
@@ -64,6 +65,9 @@ class DiscoveryEngine(ToolAdapter):
         base = request.target.rstrip("/") + "/"
         max_pages = int(request.params.get("max_pages", 40))
         max_depth = int(request.params.get("max_depth", 3))
+        # Black Box mode: robots.txt is honoured - disallowed paths are recorded as public metadata, never requested.
+        respect_robots = bool(request.params.get("respect_robots", False))
+        disallowed: list[str] = []
         result = ToolResult()
         seen: set[str] = set()
         out_of_scope: set[str] = set()
@@ -81,17 +85,26 @@ class DiscoveryEngine(ToolAdapter):
                         result.surface.append(SurfaceObservation("route", urlsplit(url).path, "GET",
                                                                  {"status": 200, "source": "well-known"}))
                         if path == "/robots.txt":
-                            for line in ex.text.splitlines()[:200]:
-                                m = re.match(r"(?i)\s*(dis)?allow:\s*(\S+)", line)
-                                if m and m.group(2) not in ("/", "*"):
-                                    queue.append((urljoin(base, m.group(2).lstrip("/").replace("*", "")), 1))
+                            rules, crawl_delay = parse_robots(ex.text)
+                            if respect_robots:
+                                disallowed = rules
+                                for rule in rules:
+                                    result.surface.append(SurfaceObservation(
+                                        "robots_disallow", rule, "", {"source": "robots.txt", "requested": False}))
+                                if crawl_delay:
+                                    ctx.rate.max_rps = ctx.rate.rps = min(ctx.rate.max_rps, 1.0 / crawl_delay)
+                            else:
+                                for line in ex.text.splitlines()[:200]:
+                                    m = re.match(r"(?i)\s*(dis)?allow:\s*(\S+)", line)
+                                    if m and m.group(2) not in ("/", "*"):
+                                        queue.append((urljoin(base, m.group(2).lstrip("/").replace("*", "")), 1))
                         if path == "/sitemap.xml":
                             for loc in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", ex.text)[:100]:
                                 queue.append((loc, 1))
                 # API specifications
                 for path in request.params.get("api_spec_paths", API_SPEC_PATHS):
                     url = urljoin(base, path.lstrip("/"))
-                    if not ctx.guard.is_in_scope(url):
+                    if not ctx.guard.is_in_scope(url) or (respect_robots and robots_blocked(path, disallowed)):
                         continue
                     ex = http.get(url, headers={"Accept": "application/json"})
                     spec = _parse_spec(ex)
@@ -126,6 +139,10 @@ class DiscoveryEngine(ToolAdapter):
                     seen.add(url)
                     if not ctx.guard.is_in_scope(url):
                         out_of_scope.add(url)
+                        continue
+                    if respect_robots and robots_blocked(urlsplit(url).path or "/", disallowed):
+                        result.surface.append(SurfaceObservation(
+                            "robots_disallow", urlsplit(url).path, "", {"source": "link", "requested": False}))
                         continue
                     try:
                         ex = http.get(url, headers={"Accept": "text/html,application/json;q=0.9,*/*;q=0.5"})
@@ -169,6 +186,44 @@ class DiscoveryEngine(ToolAdapter):
         if out_of_scope:
             result.notes.append(f"{len(out_of_scope)} out-of-scope links were recorded but not requested")
         return result
+
+
+def parse_robots(text: str) -> tuple[list[str], float]:
+    """Disallow rules and Crawl-delay that apply to every user agent (``User-agent: *`` groups)."""
+    rules: list[str] = []
+    delay = 0.0
+    applies = False
+    last_was_agent = False
+    for raw in text.splitlines()[:500]:
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        field, value = (x.strip() for x in line.split(":", 1))
+        field = field.lower()
+        if field == "user-agent":
+            applies = (applies and last_was_agent) or value == "*"
+            last_was_agent = True
+            continue
+        last_was_agent = False
+        if not applies:
+            continue
+        if field == "disallow" and value:
+            rules.append(value[:300])
+        elif field == "crawl-delay":
+            with contextlib.suppress(ValueError):
+                delay = max(delay, min(float(value), 30.0))
+    return rules[:200], delay
+
+
+def robots_blocked(path: str, rules: list[str]) -> bool:
+    """RFC 9309 matching: ``*`` matches any sequence, a trailing ``$`` anchors the end, otherwise prefix match."""
+    return any(_robots_rule(rule).match(path) for rule in rules if rule)
+
+
+def _robots_rule(rule: str) -> re.Pattern[str]:
+    anchored = rule.endswith("$")
+    body = rule[:-1] if anchored else rule
+    return re.compile("".join(".*" if ch == "*" else re.escape(ch) for ch in body) + ("$" if anchored else ""))
 
 
 def _parse_spec(ex: HttpExchange) -> dict | None:

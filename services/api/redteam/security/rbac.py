@@ -11,8 +11,10 @@ PERMISSIONS: dict[str, str] = {
     "authorization:revoke": "Revoke authorization records",
     "identity:write": "Manage test identities and credentials", "integration:write": "Manage integrations",
     "canary:write": "Register canary resources",
-    "assessment:read": "View assessments", "assessment:launch": "Launch and cancel assessments",
-    "assessment:approve": "Approve or reject intrusive tasks", "assessment:execute": "Execute tools (system)",
+    "assessment:read": "View assessments", "assessment:launch": "Launch and cancel Authorized Full assessments",
+    "assessment:launch_black_box": "Launch and cancel External Black Box (passive) assessments",
+    "assessment:approve": "Approve or reject intrusive tasks",
+    "operator:emergency_stop": "Cancel every active assessment of the organization immediately", "assessment:execute": "Execute tools (system)",
     "finding:read": "View findings", "finding:write": "Triage findings",
     "evidence:read": "View and download evidence", "report:read": "View reports",
     "report:generate": "Generate reports", "remediation:write": "Manage remediation tasks",
@@ -21,6 +23,7 @@ PERMISSIONS: dict[str, str] = {
 
 _READ = {"org:read", "project:read", "asset:read", "assessment:read", "finding:read", "report:read"}
 _ANALYST = _READ | {"evidence:read", "finding:write", "remediation:write", "report:generate", "assessment:launch",
+                    "assessment:launch_black_box", "operator:emergency_stop",
                     "canary:write", "verification:write", "asset:write", "project:write"}
 _ADMIN = _ANALYST | {"scope:write", "authorization:create", "authorization:revoke", "identity:write",
                      "integration:write", "assessment:approve", "audit:read", "monitoring:write"}

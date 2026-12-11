@@ -16,13 +16,16 @@ from redteam.db.models import (
     Approval,
     ApprovalStatus,
     Assessment,
+    Asset,
     AuditLog,
     Authorization,
 )
 from redteam.services.assessments import (
     AssessmentError,
+    AssessmentRateLimited,
     cancel,
     create_assessment,
+    create_black_box_assessment,
     decide,
     enqueue,
     retest_categories,
@@ -40,18 +43,42 @@ def list_assessments(project_id: uuid.UUID | None = None, ctx: OrgContext = Depe
     return db.execute(q.order_by(Assessment.created_at.desc()).limit(200)).scalars().all()
 
 
+LAUNCH_PERMISSION = {"authorized_full": "assessment:launch", "external_black_box": "assessment:launch_black_box"}
+
+
 @router.post("/assessments", response_model=AssessmentOut, status_code=201)
-def launch(body: AssessmentIn, request: Request, ctx: OrgContext = Depends(require("assessment:launch")),
+def launch(body: AssessmentIn, request: Request, ctx: OrgContext = Depends(require("assessment:read")),
            db: Session = Depends(get_db)):
-    auth = get_or_404(db, Authorization, body.authorization_id, ctx.org_id)
+    # Each mode has its own permission; holding one never implies the other.
+    mode = body.resolved_mode
+    ctx.require(LAUNCH_PERMISSION[mode])
+    problems = body.mode_problems()
+    if problems:
+        raise HTTPException(422, "; ".join(problems))
     try:
-        a = create_assessment(db, auth=auth, name=body.name, objective=body.objective, categories=body.categories,
-                              identity_ids=[str(i) for i in body.identity_ids], user_id=ctx.user_id)
+        if mode == "external_black_box":
+            asset = get_or_404(db, Asset, body.asset_id, ctx.org_id)
+            a = create_black_box_assessment(db, asset=asset, name=body.name, objective=body.objective,
+                                            categories=body.categories, user_id=ctx.user_id,
+                                            acknowledged=body.acknowledge)
+            details = {"categories": a.categories, "assessment_mode": a.assessment_mode,
+                       "authorization_scope": a.authorization_scope, "knowledge_mode": a.knowledge_mode,
+                       "target": a.target_host,
+                       "asset": str(asset.id), "acknowledged": True}
+        else:
+            auth = get_or_404(db, Authorization, body.authorization_id, ctx.org_id)
+            a = create_assessment(db, auth=auth, name=body.name, objective=body.objective,
+                                  categories=body.categories, identity_ids=[str(i) for i in body.identity_ids],
+                                  user_id=ctx.user_id, knowledge_mode=body.knowledge_mode)
+            details = {"categories": a.categories, "assessment_mode": a.assessment_mode,
+                       "authorization_scope": a.authorization_scope, "knowledge_mode": a.knowledge_mode,
+                       "authorization": str(auth.id)}
+    except AssessmentRateLimited as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after)}) from exc
     except AssessmentError as exc:
         raise HTTPException(422, str(exc)) from exc
     audit(db, org_id=ctx.org_id, actor_type="user", actor_id=ctx.user_id, action="assessment.launched",
-          resource_type="assessment", resource_id=a.id, ip=client_ip(request),
-          details={"categories": a.categories, "authorization": str(auth.id)})
+          resource_type="assessment", resource_id=a.id, ip=client_ip(request), details=details)
     db.commit()
     enqueue(a.id)
     return a
@@ -79,6 +106,15 @@ def get_assessment(assessment_id: uuid.UUID, ctx: OrgContext = Depends(require("
     }
 
 
+@router.get("/assessments/{assessment_id}/attack-graph")
+def attack_graph(assessment_id: uuid.UUID, ctx: OrgContext = Depends(require("finding:read")),
+                 db: Session = Depends(get_db)) -> dict:
+    """Attack-path graph built from stored findings and evidence: verified paths vs hypothetical ones."""
+    from redteam.analysis.attack_paths import build_attack_graph
+
+    return build_attack_graph(db, get_or_404(db, Assessment, assessment_id, ctx.org_id))
+
+
 @router.get("/assessments/{assessment_id}/activity")
 def activity(assessment_id: uuid.UUID, after: int = 0, ctx: OrgContext = Depends(require("assessment:read")),
              db: Session = Depends(get_db)) -> list[dict]:
@@ -94,8 +130,9 @@ def activity(assessment_id: uuid.UUID, after: int = 0, ctx: OrgContext = Depends
 
 @router.post("/assessments/{assessment_id}/cancel", response_model=AssessmentOut)
 def cancel_assessment(assessment_id: uuid.UUID, request: Request,
-                      ctx: OrgContext = Depends(require("assessment:launch")), db: Session = Depends(get_db)):
+                      ctx: OrgContext = Depends(require("assessment:read")), db: Session = Depends(get_db)):
     a = get_or_404(db, Assessment, assessment_id, ctx.org_id)
+    ctx.require(LAUNCH_PERMISSION[a.assessment_mode])
     try:
         cancel(db, a, ctx.user_id, client_ip(request))
     except AssessmentError as exc:
@@ -125,21 +162,34 @@ def decide_approval(approval_id: uuid.UUID, body: DecisionIn, request: Request,
 
 
 @router.post("/assessments/{assessment_id}/retest", response_model=AssessmentOut, status_code=201)
-def retest(assessment_id: uuid.UUID, request: Request, ctx: OrgContext = Depends(require("assessment:launch")),
+def retest(assessment_id: uuid.UUID, request: Request, ctx: OrgContext = Depends(require("assessment:read")),
            db: Session = Depends(get_db)):
     original = get_or_404(db, Assessment, assessment_id, ctx.org_id)
+    # A retest runs in the original's mode: a Black Box finding is re-observed passively, never escalated.
+    ctx.require(LAUNCH_PERMISSION[original.assessment_mode])
     cats = retest_categories(db, original)
     if not cats:
         raise HTTPException(422, "no open findings to retest")
-    auth = db.get(Authorization, original.authorization_id)
     try:
-        a = create_assessment(db, auth=auth, name=f"Retest: {original.name}", objective="Verify remediation",
-                              categories=cats, identity_ids=list(original.identity_ids), user_id=ctx.user_id,
-                              retest_of=original.id)
+        if original.assessment_mode == "external_black_box":
+            asset_id = original.scope_context["scope_snapshot"]["assets"][0]["id"]
+            asset = get_or_404(db, Asset, uuid.UUID(asset_id), ctx.org_id)
+            a = create_black_box_assessment(db, asset=asset, name=f"Retest: {original.name}",
+                                            objective="Re-observe passive indicators", categories=cats,
+                                            user_id=ctx.user_id, acknowledged=True)
+            a.retest_of_id = original.id
+        else:
+            auth = db.get(Authorization, original.authorization_id)
+            a = create_assessment(db, auth=auth, name=f"Retest: {original.name}", objective="Verify remediation",
+                                  categories=cats, identity_ids=list(original.identity_ids), user_id=ctx.user_id,
+                                  retest_of=original.id, knowledge_mode=original.knowledge_mode)
+    except AssessmentRateLimited as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after)}) from exc
     except AssessmentError as exc:
         raise HTTPException(422, str(exc)) from exc
     audit(db, org_id=ctx.org_id, actor_type="user", actor_id=ctx.user_id, action="assessment.retest_launched",
-          resource_type="assessment", resource_id=a.id, ip=client_ip(request), details={"of": str(original.id)})
+          resource_type="assessment", resource_id=a.id, ip=client_ip(request),
+          details={"of": str(original.id), "assessment_mode": a.assessment_mode})
     db.commit()
     enqueue(a.id)
     return a

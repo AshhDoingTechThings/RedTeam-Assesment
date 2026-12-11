@@ -56,6 +56,41 @@ def agents(_=Depends(principal)) -> list[dict]:
     return [chief] + [a.describe() for a in ALL_AGENTS]
 
 
+@router.get("/catalog/modes")
+def modes(_=Depends(principal)) -> dict:
+    """What each authorization scope and knowledge mode permits, served from the policy itself so the portal never
+    shows limits that differ from what the server enforces."""
+    from redteam.config import get_settings
+    from redteam.policy.modes import (
+        BLACK_BOX_CATEGORIES,
+        CATEGORY_MIN_KNOWLEDGE,
+        KNOWLEDGE_LABELS,
+        SCOPE_LABELS,
+        AssessmentMode,
+        policy,
+    )
+    from redteam.services.assessments import (
+        BLACK_BOX_ACKNOWLEDGEMENT,
+        BLACK_BOX_EXCLUDED_PATHS,
+        BLACK_BOX_VALID_HOURS,
+    )
+
+    s, p = get_settings(), policy(AssessmentMode.external_black_box)
+    return {
+        "scopes": [{"key": k.value, "label": v} for k, v in SCOPE_LABELS.items()],
+        "knowledge_modes": [{"key": k.value, "label": v} for k, v in KNOWLEDGE_LABELS.items()],
+        "category_min_knowledge": {c: str(k) for c, k in CATEGORY_MIN_KNOWLEDGE.items()},
+        "external_discovery": {
+            "acknowledgement": BLACK_BOX_ACKNOWLEDGEMENT, "categories": sorted(BLACK_BOX_CATEGORIES),
+            "excluded_paths": list(BLACK_BOX_EXCLUDED_PATHS), "asset_types": ["web_application", "api"],
+            "rate_limit_rps": p.max_requests_per_second, "request_budget": p.max_requests_total,
+            "max_concurrency": p.max_concurrency, "validity_hours": BLACK_BOX_VALID_HOURS,
+            "daily_limit_per_org": s.black_box_daily_limit_per_org,
+            "hourly_limit_per_target": s.black_box_hourly_limit_per_target,
+        },
+    }
+
+
 @router.get("/orgs/{org_id}/dashboard")
 def dashboard(ctx: OrgContext = Depends(require("org:read")), db: Session = Depends(get_db)) -> dict:
     org = ctx.org_id

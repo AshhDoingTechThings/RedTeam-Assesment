@@ -42,8 +42,11 @@ router = APIRouter(prefix="/api/v1/orgs/{org_id}", tags=["findings"])
 def list_findings(project_id: uuid.UUID | None = None, assessment_id: uuid.UUID | None = None,
                   category: str | None = None, category_prefix: str | None = None, severity: str | None = None,
                   verification: str | None = None, status: str | None = None,
+                  assessment_mode: str | None = None,
                   ctx: OrgContext = Depends(require("finding:read")), db: Session = Depends(get_db)):
     q = select(Finding).where(Finding.org_id == ctx.org_id)
+    if assessment_mode:
+        q = q.where(Finding.assessment_mode == assessment_mode)
     if project_id:
         q = q.where(Finding.project_id == project_id)
     if assessment_id:
@@ -214,10 +217,11 @@ def generate_report(assessment_id: uuid.UUID, body: ReportIn, request: Request,
     key = f"org/{a.org_id}/reports/{rid}.{body.format}"
     sha = get_store().put(key, content)
     r = Report(id=rid, org_id=a.org_id, project_id=a.project_id, assessment_id=a.id, format=body.format,
-               storage_key=key, sha256=sha, size_bytes=len(content), generated_by=ctx.user_id)
+               assessment_mode=a.assessment_mode, storage_key=key, sha256=sha, size_bytes=len(content), generated_by=ctx.user_id)
     db.add(r)
     audit(db, org_id=ctx.org_id, actor_type="user", actor_id=ctx.user_id, action="report.generated",
-          resource_type="report", resource_id=rid, ip=client_ip(request), details={"format": body.format, "sha256": sha})
+          resource_type="report", resource_id=rid, ip=client_ip(request), details={"format": body.format, "sha256": sha,
+                                                                         "assessment_mode": a.assessment_mode})
     db.flush()
     return r
 
