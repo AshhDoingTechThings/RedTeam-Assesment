@@ -198,7 +198,7 @@ def make_api(app):
 @pytest.fixture(autouse=True)
 def _reset_rate_limiters() -> Iterator[None]:
     """The auth limiter is process-wide; tests register many users from the same client address."""
-    from redteam.api.deps import limiter
+    from redteam.coord import limiter
 
-    limiter._hits.clear()
+    limiter.reset()
     yield
